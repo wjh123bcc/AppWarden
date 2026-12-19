@@ -2,6 +2,9 @@ mod models;
 mod win;
 mod commands;
 
+use tauri::Manager;
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
