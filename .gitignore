@@ -14,6 +14,12 @@ node_modules
 dist
 dist-ssr
 *.local
+debug
+target
+**/*.rs.bk
+*.pdb
+**/mutants.out*/
+rustc-ice-*.txt
 
 # Editor directories and files
 .vscode/*
