@@ -14,7 +14,7 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 let app_handle = app.handle().clone();
-                window.on_window_event(move |_window, event| {
+                window.on_window_event(move |event| {
                     if matches!(event, tauri::WindowEvent::Focused(false)) {
                         if let Some(state) = app_handle.try_state::<commands::global_shortcut::SharedGlobalShortcutState>() {
                             let hide_on_blur = state
