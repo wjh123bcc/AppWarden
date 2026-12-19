@@ -86,6 +86,36 @@ pub fn build_uninstall_command(app: &AppItem) -> Result<(String, String), String
 }
 
 #[tauri::command]
+pub fn uninstall_app(app: AppItem) -> Result<UninstallResult, String> {
+    let mut logs = vec![format!("开始普通卸载：{}", app.name)];
+    let command = app.uninstall_string
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("未找到普通卸载命令")?;
+    let (exe, args) = parse_executable(command);
+    logs.push(format!("卸载命令：{} {}", exe, args));
+
+    let mut process = Command::new(&exe);
+    if !args.is_empty() {
+        for arg in args.split_whitespace() {
+            process.arg(arg);
+        }
+    }
+    process.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let child = process.spawn().map_err(|e| format!("无法启动卸载器：{e}"))?;
+    let pid = child.id();
+    logs.push(format!("卸载器进程 PID：{pid}"));
+
+    Ok(UninstallResult {
+        success: true,
+        pid: Some(pid),
+        message: "普通卸载器已启动，请在卸载器中确认".to_string(),
+        logs,
+        residuals: Vec::new(),
+    })
+}
+
+#[tauri::command]
 pub fn force_uninstall(app: AppItem) -> Result<UninstallResult, String> {
     let mut logs = Vec::new();
     logs.push(format!("开始处理：{}", app.name));
@@ -102,34 +132,6 @@ pub fn force_uninstall(app: AppItem) -> Result<UninstallResult, String> {
     let mut command = Command::new(&exe);
     if !args.is_empty() {
         for arg in args.split_whitespace() { command.arg(arg); }
-    }
-
-    #[tauri::command]
-    pub fn uninstall_app(app: AppItem) -> Result<UninstallResult, String> {
-        let mut logs = vec![format!("开始普通卸载：{}", app.name)];
-        let command = app.uninstall_string
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("未找到普通卸载命令")?;
-        let (exe, args) = parse_executable(command);
-        logs.push(format!("卸载命令：{} {}", exe, args));
-
-        let mut process = Command::new(&exe);
-        if !args.is_empty() {
-            for arg in args.split_whitespace() { process.arg(arg); }
-        }
-        process.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let child = process.spawn().map_err(|e| format!("无法启动卸载器：{e}"))?;
-        let pid = child.id();
-        logs.push(format!("卸载器进程 PID：{pid}"));
-
-        Ok(UninstallResult {
-            success: true,
-            pid: Some(pid),
-            message: "普通卸载器已启动，请在卸载器中确认".to_string(),
-            logs,
-            residuals: Vec::new(),
-        })
     }
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 

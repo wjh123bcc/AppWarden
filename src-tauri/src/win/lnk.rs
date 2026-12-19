@@ -1,9 +1,11 @@
 use crate::models::ParsedShortcut;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 
 #[cfg(windows)]
 use windows::{
-    core::{GUID, PCWSTR},
+    core::{GUID, Interface, PCWSTR},
     Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED, STGM,
