@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
@@ -41,6 +42,13 @@ interface UninstallResult {
   residuals: ResidualItem[]
 }
 
+interface ShortcutStatus {
+  ok: boolean
+  message: string
+  shortcut: string
+  hideOnBlur: boolean
+}
+
 const apps = ref<AppItem[]>([])
 const search = ref('')
 const dragActive = ref(false)
@@ -48,6 +56,117 @@ const busy = ref(false)
 const logs = ref<string[]>([])
 const residuals = ref<ResidualItem[]>([])
 const status = ref('就绪')
+const searchInput = ref<HTMLInputElement | null>(null)
+const settingsOpen = ref(false)
+const shortcut = ref('Super+Y')
+const shortcutDisplay = ref('Win+Y')
+const hideOnBlur = ref(false)
+const shortcutStatus = ref('')
+const recordingShortcut = ref(false)
+const recommendedShortcuts = ['Alt+Space', 'Ctrl+Alt+Space', 'Ctrl+Shift+Space']
+
+function toDisplayShortcut(value: string) {
+  return value
+    .replace('Super+', 'Win+')
+    .replace('Control+', 'Ctrl+')
+    .replace('CommandOrControl+', 'Ctrl+')
+}
+
+function normalizeShortcut(value: string) {
+  return value
+    .replace('Win+', 'Super+')
+    .replace('Ctrl+', 'Control+')
+}
+
+async function loadShortcut() {
+  try {
+    const result = await invoke<ShortcutStatus>('get_global_shortcut')
+    shortcut.value = result.shortcut
+    shortcutDisplay.value = toDisplayShortcut(result.shortcut)
+    hideOnBlur.value = result.hideOnBlur
+    shortcutStatus.value = result.message
+  } catch (error) {
+    shortcutStatus.value = String(error)
+  }
+}
+
+async function saveShortcut(value: string) {
+  try {
+    const result = await invoke<ShortcutStatus>('set_global_shortcut', { shortcut: normalizeShortcut(value) })
+    shortcut.value = result.shortcut
+    shortcutDisplay.value = toDisplayShortcut(result.shortcut)
+    hideOnBlur.value = result.hideOnBlur
+    shortcutStatus.value = result.message
+  } catch (error) {
+    shortcutStatus.value = String(error)
+  }
+}
+
+async function toggleHideOnBlur() {
+  try {
+    const result = await invoke<ShortcutStatus>('set_hide_on_blur', { hideOnBlur: hideOnBlur.value })
+    shortcutStatus.value = result.message
+  } catch (error) {
+    shortcutStatus.value = String(error)
+  }
+}
+
+function eventToShortcut(event: KeyboardEvent) {
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) return null
+
+  const modifiers: string[] = []
+  if (event.metaKey) modifiers.push('Super')
+  if (event.ctrlKey) modifiers.push('Control')
+  if (event.altKey) modifiers.push('Alt')
+  if (event.shiftKey) modifiers.push('Shift')
+
+  let key = event.key
+  if (['Meta', 'Control', 'Alt', 'Shift'].includes(key)) return null
+  if (key === ' ') key = 'Space'
+  else if (key === 'Escape') key = 'Escape'
+  else if (key.length === 1) key = key.toUpperCase()
+  else {
+    const keyMap: Record<string, string> = {
+      ArrowUp: 'Up',
+      ArrowDown: 'Down',
+      ArrowLeft: 'Left',
+      ArrowRight: 'Right',
+      Enter: 'Enter',
+      Backspace: 'Backspace',
+      Delete: 'Delete',
+      Tab: 'Tab',
+      Home: 'Home',
+      End: 'End',
+      PageUp: 'PageUp',
+      PageDown: 'PageDown',
+    }
+    key = keyMap[key] || key
+  }
+
+  return [...modifiers, key].join('+')
+}
+
+async function onGlobalKeydown(event: KeyboardEvent) {
+  if (recordingShortcut.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === 'Escape') {
+      recordingShortcut.value = false
+      shortcutStatus.value = '快捷键录制已取消'
+      return
+    }
+    const captured = eventToShortcut(event)
+    if (captured) {
+      recordingShortcut.value = false
+      await saveShortcut(captured)
+    }
+    return
+  }
+
+  if (event.key === 'Escape') {
+    await invoke('hide_window')
+  }
+}
 
 const filteredApps = computed(() => {
   const keyword = search.value.trim().toLowerCase()
@@ -169,11 +288,29 @@ function formatSize(size?: number) {
 
 onMounted(async () => {
   await refresh()
+  await loadShortcut()
   const window = getCurrentWindow()
   await window.onDragDropEvent((event) => {
     if (event.payload.type === 'over') dragActive.value = true
     if (event.payload.type === 'leave') dragActive.value = false
     if (event.payload.type === 'drop') handleDrop(event.payload.paths)
+  })
+
+  await listen('appwarden://focus-search', () => {
+    requestAnimationFrame(() => {
+      searchInput.value?.focus()
+      searchInput.value?.select()
+    })
+  })
+
+  globalThis.addEventListener('keydown', onGlobalKeydown)
+  globalThis.addEventListener('beforeunload', () => {
+    globalThis.removeEventListener('keydown', onGlobalKeydown)
+  })
+  globalThis.addEventListener('blur', () => {
+    if (hideOnBlur.value) {
+      invoke('hide_window')
+    }
   })
 })
 </script>
@@ -190,14 +327,65 @@ onMounted(async () => {
           <p class="text-xs text-slate-500">{{ status }}</p>
         </div>
         <input
+          ref="searchInput"
           v-model="search"
           class="w-72 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-sm outline-none focus:border-cyan-400/50"
           placeholder="搜索应用或发布者"
         />
+        <button class="rounded-lg border border-white/10 px-3 py-2 text-sm hover:bg-white/5" @click="settingsOpen = !settingsOpen">
+          快捷键
+        </button>
         <button class="rounded-lg border border-white/10 px-3 py-2 text-sm hover:bg-white/5" :disabled="busy" @click="refresh">
           刷新
         </button>
       </header>
+
+      <section v-if="settingsOpen" class="mb-4 rounded-xl border border-cyan-400/20 bg-cyan-400/[0.04] p-4">
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <h2 class="text-sm font-semibold text-white">全局快捷键</h2>
+            <p class="mt-1 text-xs text-slate-500">呼出或隐藏 AppWarden，不监听其他按键或输入内容。</p>
+          </div>
+          <button class="text-xs text-slate-500 hover:text-slate-300" @click="settingsOpen = false">关闭</button>
+        </div>
+
+        <div class="mt-4 flex flex-wrap items-center gap-2">
+          <button
+            class="min-w-32 rounded-lg border px-3 py-2 text-sm"
+            :class="recordingShortcut ? 'border-cyan-300 bg-cyan-400/10 text-cyan-300' : 'border-white/10 bg-white/[0.04] text-white'"
+            @click="recordingShortcut = true"
+          >
+            {{ recordingShortcut ? '请按下组合键…' : shortcutDisplay }}
+          </button>
+          <button class="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-300 hover:bg-white/5" @click="saveShortcut('Super+Y')">
+            恢复默认（Win+Y）
+          </button>
+        </div>
+
+        <div v-if="!shortcutStatus.toLowerCase().includes('已注册') && shortcutStatus" class="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[0.05] px-3 py-2 text-xs text-amber-200">
+          {{ shortcutStatus }}
+        </div>
+        <p v-else class="mt-3 text-xs" :class="shortcutStatus ? 'text-emerald-300' : 'text-slate-500'">
+          {{ shortcutStatus || '正在检查快捷键状态…' }}
+        </p>
+
+        <div class="mt-3 flex flex-wrap gap-2">
+          <span class="py-2 text-xs text-slate-500">推荐快捷键：</span>
+          <button
+            v-for="item in recommendedShortcuts"
+            :key="item"
+            class="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-300 hover:bg-white/5"
+            @click="saveShortcut(item)"
+          >
+            {{ item }}
+          </button>
+        </div>
+
+        <label class="mt-4 flex items-center gap-2 text-xs text-slate-300">
+          <input v-model="hideOnBlur" type="checkbox" class="accent-cyan-400" @change="toggleHideOnBlur" />
+          失焦自动隐藏
+        </label>
+      </section>
 
       <section
         class="mb-4 rounded-xl border border-dashed px-5 py-4 text-center transition"
