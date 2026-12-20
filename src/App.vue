@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { listen } from '@tauri-apps/api/event'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import packageInfo from '../package.json'
 
 interface AppItem {
   id: string
@@ -49,6 +50,29 @@ interface ShortcutStatus {
   hideOnBlur: boolean
 }
 
+interface UpdateInfo {
+  currentVersion: string
+  latestVersion: string
+  hasUpdate: boolean
+  releaseNotes: string
+  releaseUrl: string
+  downloadUrl?: string
+  publishedAt?: string
+  checkedAt: string
+  ignored: boolean
+}
+
+interface AppPreferences {
+  globalShortcut: string
+  hideOnBlur: boolean
+  autoCheckUpdates: boolean
+  ignoredVersion?: string
+  theme: string
+  backdropBlur: boolean
+}
+
+type Page = 'apps' | 'locked' | 'logs' | 'settings' | 'about'
+
 const apps = ref<AppItem[]>([])
 const search = ref('')
 const dragActive = ref(false)
@@ -56,8 +80,10 @@ const busy = ref(false)
 const logs = ref<string[]>([])
 const residuals = ref<ResidualItem[]>([])
 const status = ref('就绪')
+const lastScan = ref('')
+const page = ref<Page>('apps')
+const selectedAppId = ref('')
 const searchInput = ref<HTMLInputElement | null>(null)
-const settingsOpen = ref(false)
 const shortcut = ref('Super+Y')
 const shortcutDisplay = ref('Win+Y')
 const hideOnBlur = ref(false)
@@ -65,11 +91,38 @@ const shortcutStatus = ref('')
 const recordingShortcut = ref(false)
 const recommendedShortcuts = ['Alt+Space', 'Ctrl+Alt+Space', 'Ctrl+Shift+Space']
 
+const theme = ref<'system' | 'dark' | 'light'>('system')
+const backdropBlur = ref(false)
+const autoCheckUpdates = ref(true)
+const ignoredVersion = ref('')
+const updateInfo = ref<UpdateInfo | null>(null)
+const updateChecking = ref(false)
+const updateMessage = ref('')
+const unlisteners: UnlistenFn[] = []
+
+const currentVersion = packageInfo.version
+const recentLogs = computed(() => logs.value.slice(-100).reverse())
+
+const filteredApps = computed(() => {
+  const keyword = search.value.trim().toLowerCase()
+  let result = apps.value
+  if (page.value === 'locked') result = result.filter(app => app.isLocked)
+  if (!keyword) return result
+  return result.filter(app =>
+    app.name.toLowerCase().includes(keyword) ||
+    app.publisher?.toLowerCase().includes(keyword) ||
+    app.installLocation?.toLowerCase().includes(keyword) ||
+    app.exePath?.toLowerCase().includes(keyword)
+  )
+})
+
+const lockedCount = computed(() => apps.value.filter(app => app.isLocked).length)
+
 function toDisplayShortcut(value: string) {
   return value
     .replace('Super+', 'Win+')
     .replace('Control+', 'Ctrl+')
-    .replace('CommandOrControl+', 'Ctrl+')
+    .replace('Alt+', 'Alt+')
 }
 
 function normalizeShortcut(value: string) {
@@ -78,109 +131,19 @@ function normalizeShortcut(value: string) {
     .replace('Ctrl+', 'Control+')
 }
 
-async function loadShortcut() {
-  try {
-    const result = await invoke<ShortcutStatus>('get_global_shortcut')
-    shortcut.value = result.shortcut
-    shortcutDisplay.value = toDisplayShortcut(result.shortcut)
-    hideOnBlur.value = result.hideOnBlur
-    shortcutStatus.value = result.message
-  } catch (error) {
-    shortcutStatus.value = String(error)
-  }
+function applyTheme() {
+  const root = document.documentElement
+  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+  const dark = theme.value === 'dark' || (theme.value === 'system' && prefersDark)
+  root.dataset.theme = dark ? 'dark' : 'light'
+  root.dataset.glass = backdropBlur.value ? 'true' : 'false'
 }
-
-async function saveShortcut(value: string) {
-  try {
-    const result = await invoke<ShortcutStatus>('set_global_shortcut', { shortcut: normalizeShortcut(value) })
-    shortcut.value = result.shortcut
-    shortcutDisplay.value = toDisplayShortcut(result.shortcut)
-    hideOnBlur.value = result.hideOnBlur
-    shortcutStatus.value = result.message
-  } catch (error) {
-    shortcutStatus.value = String(error)
-  }
-}
-
-async function toggleHideOnBlur() {
-  try {
-    const result = await invoke<ShortcutStatus>('set_hide_on_blur', { hideOnBlur: hideOnBlur.value })
-    shortcutStatus.value = result.message
-  } catch (error) {
-    shortcutStatus.value = String(error)
-  }
-}
-
-function eventToShortcut(event: KeyboardEvent) {
-  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) return null
-
-  const modifiers: string[] = []
-  if (event.metaKey) modifiers.push('Super')
-  if (event.ctrlKey) modifiers.push('Control')
-  if (event.altKey) modifiers.push('Alt')
-  if (event.shiftKey) modifiers.push('Shift')
-
-  let key = event.key
-  if (['Meta', 'Control', 'Alt', 'Shift'].includes(key)) return null
-  if (key === ' ') key = 'Space'
-  else if (key === 'Escape') key = 'Escape'
-  else if (key.length === 1) key = key.toUpperCase()
-  else {
-    const keyMap: Record<string, string> = {
-      ArrowUp: 'Up',
-      ArrowDown: 'Down',
-      ArrowLeft: 'Left',
-      ArrowRight: 'Right',
-      Enter: 'Enter',
-      Backspace: 'Backspace',
-      Delete: 'Delete',
-      Tab: 'Tab',
-      Home: 'Home',
-      End: 'End',
-      PageUp: 'PageUp',
-      PageDown: 'PageDown',
-    }
-    key = keyMap[key] || key
-  }
-
-  return [...modifiers, key].join('+')
-}
-
-async function onGlobalKeydown(event: KeyboardEvent) {
-  if (recordingShortcut.value) {
-    event.preventDefault()
-    event.stopPropagation()
-    if (event.key === 'Escape') {
-      recordingShortcut.value = false
-      shortcutStatus.value = '快捷键录制已取消'
-      return
-    }
-    const captured = eventToShortcut(event)
-    if (captured) {
-      recordingShortcut.value = false
-      await saveShortcut(captured)
-    }
-    return
-  }
-
-  if (event.key === 'Escape') {
-    await invoke('hide_window')
-  }
-}
-
-const filteredApps = computed(() => {
-  const keyword = search.value.trim().toLowerCase()
-  if (!keyword) return apps.value
-  return apps.value.filter(app =>
-    app.name.toLowerCase().includes(keyword) ||
-    app.publisher?.toLowerCase().includes(keyword)
-  )
-})
 
 async function refresh() {
   status.value = '正在扫描已安装应用'
   try {
     apps.value = await invoke<AppItem[]>('scan_installed_apps')
+    lastScan.value = new Date().toLocaleString()
     status.value = `已找到 ${apps.value.length} 个应用`
   } catch (error) {
     status.value = '扫描失败'
@@ -192,7 +155,13 @@ async function handleDrop(paths: string[]) {
   dragActive.value = false
   for (const path of paths) {
     const lower = path.toLowerCase()
-    if (!lower.endsWith('.lnk') && !lower.endsWith('.exe')) continue
+    if (!lower.endsWith('.lnk') && !lower.endsWith('.exe')) {
+      logs.value.push(`已忽略不支持的拖入文件：${path}`)
+      continue
+    }
+    if (!lower.endsWith('.lnk')) {
+      logs.value.push(`请优先拖入桌面快捷方式；已直接解析可执行文件：${path}`)
+    }
     busy.value = true
     status.value = '正在解析并锁定'
     try {
@@ -200,6 +169,8 @@ async function handleDrop(paths: string[]) {
       const item = await invoke<AppItem>('lock_app', { parsed })
       const index = apps.value.findIndex(app => app.id === item.id)
       if (index === -1) apps.value.unshift(item)
+      else apps.value[index] = item
+      logs.value.push(`已锁定：${item.name}`)
       status.value = `已锁定 ${item.name}`
     } catch (error) {
       logs.value.push(String(error))
@@ -215,6 +186,7 @@ async function unlock(app: AppItem) {
   if (!window.confirm(`解除锁定“${app.name}”？不会卸载软件。`)) return
   await invoke('unlock_app', { appId: app.id })
   await refresh()
+  logs.value.push(`已解除锁定：${app.name}`)
 }
 
 async function normalUninstall(app: AppItem) {
@@ -280,181 +252,487 @@ async function cleanup() {
   }
 }
 
+async function loadShortcutAndPreferences() {
+  try {
+    const statusResult = await invoke<ShortcutStatus>('get_global_shortcut')
+    shortcut.value = statusResult.shortcut
+    shortcutDisplay.value = toDisplayShortcut(statusResult.shortcut)
+    hideOnBlur.value = statusResult.hideOnBlur
+    shortcutStatus.value = statusResult.message
+  } catch (error) {
+    shortcutStatus.value = String(error)
+  }
+
+  try {
+    const preferences = await invoke<AppPreferences>('get_app_preferences')
+    shortcut.value = preferences.globalShortcut
+    shortcutDisplay.value = toDisplayShortcut(preferences.globalShortcut)
+    hideOnBlur.value = preferences.hideOnBlur
+    autoCheckUpdates.value = preferences.autoCheckUpdates
+    ignoredVersion.value = preferences.ignoredVersion || ''
+    theme.value = (preferences.theme as 'system' | 'dark' | 'light') || 'system'
+    backdropBlur.value = preferences.backdropBlur
+    applyTheme()
+  } catch (error) {
+    logs.value.push(`读取设置失败：${error}`)
+  }
+}
+
+async function saveShortcut(value: string) {
+  try {
+    const result = await invoke<ShortcutStatus>('set_global_shortcut', { shortcut: normalizeShortcut(value) })
+    shortcut.value = result.shortcut
+    shortcutDisplay.value = toDisplayShortcut(result.shortcut)
+    hideOnBlur.value = result.hideOnBlur
+    shortcutStatus.value = result.message
+  } catch (error) {
+    shortcutStatus.value = String(error)
+  }
+}
+
+async function toggleHideOnBlur() {
+  try {
+    const result = await invoke<ShortcutStatus>('set_hide_on_blur', { hideOnBlur: hideOnBlur.value })
+    shortcutStatus.value = result.message
+  } catch (error) {
+    shortcutStatus.value = String(error)
+  }
+}
+
+async function savePreferences() {
+  try {
+    await invoke('set_update_preferences', {
+      autoCheckUpdates: autoCheckUpdates.value,
+      ignoredVersion: ignoredVersion.value || null,
+      theme: theme.value,
+      backdropBlur: backdropBlur.value,
+    })
+    applyTheme()
+  } catch (error) {
+    logs.value.push(`保存设置失败：${error}`)
+  }
+}
+
+async function restoreDefaults() {
+  theme.value = 'system'
+  backdropBlur.value = false
+  autoCheckUpdates.value = true
+  hideOnBlur.value = false
+  ignoredVersion.value = ''
+  await Promise.all([
+    saveShortcut('Super+Y'),
+    toggleHideOnBlur(),
+    savePreferences(),
+  ])
+}
+
+function eventToShortcut(event: KeyboardEvent) {
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) return null
+  const modifiers: string[] = []
+  if (event.metaKey) modifiers.push('Super')
+  if (event.ctrlKey) modifiers.push('Control')
+  if (event.altKey) modifiers.push('Alt')
+  if (event.shiftKey) modifiers.push('Shift')
+  let key = event.key
+  if (['Meta', 'Control', 'Alt', 'Shift'].includes(key)) return null
+  if (key === ' ') key = 'Space'
+  else if (key.length === 1) key = key.toUpperCase()
+  else {
+    const keyMap: Record<string, string> = {
+      ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+      Enter: 'Enter', Backspace: 'Backspace', Delete: 'Delete', Tab: 'Tab',
+      Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+    }
+    key = keyMap[key] || key
+  }
+  return [...modifiers, key].join('+')
+}
+
+async function onGlobalKeydown(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    searchInput.value?.focus()
+    return
+  }
+  if (recordingShortcut.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === 'Escape') {
+      recordingShortcut.value = false
+      shortcutStatus.value = '快捷键录制已取消'
+      return
+    }
+    const captured = eventToShortcut(event)
+    if (captured) {
+      recordingShortcut.value = false
+      await saveShortcut(captured)
+    }
+    return
+  }
+  if (event.key === 'Escape') await invoke('hide_window')
+}
+
+async function checkForUpdate(force = false) {
+  updateChecking.value = true
+  if (force) updateMessage.value = '正在检查最新版本…'
+  try {
+    const result = await invoke<UpdateInfo>('check_for_update', { force })
+    updateInfo.value = result
+    if (result.hasUpdate) {
+      updateMessage.value = `发现新版本 v${result.latestVersion}`
+    } else if (force) {
+      updateMessage.value = result.ignored
+        ? `已忽略 v${result.latestVersion}，当前版本 v${result.currentVersion}`
+        : `当前已是最新版本 v${result.currentVersion}`
+    } else {
+      updateMessage.value = ''
+    }
+  } catch (error) {
+    if (force) updateMessage.value = `检查更新失败：${String(error)}`
+  } finally {
+    updateChecking.value = false
+  }
+}
+
+async function openRelease() {
+  const url = updateInfo.value?.releaseUrl
+  if (!url) return
+  try {
+    await invoke('open_release_page', { url })
+  } catch (error) {
+    updateMessage.value = `无法打开 Release：${String(error)}`
+  }
+}
+
+async function openGithubRepository() {
+  try {
+    await invoke('open_release_page', { url: 'https://github.com/wjh123bcc/AppWarden/' })
+  } catch (error) {
+    updateMessage.value = `无法打开 GitHub：${String(error)}`
+  }
+}
+
+async function ignoreUpdate() {
+  if (!updateInfo.value) return
+  ignoredVersion.value = updateInfo.value.latestVersion
+  await savePreferences()
+  await checkForUpdate(true)
+  updateMessage.value = `已忽略新版本 v${updateInfo.value.latestVersion}`
+}
+
 function formatSize(size?: number) {
   if (!size) return '未知大小'
   if (size < 1024) return `${size} KB`
   return `${(size / 1024).toFixed(1)} MB`
 }
 
+function formatReleaseNotes(notes: string) {
+  const plain = notes.replace(/[#*`>\[\]()]/g, '').replace(/\r?\n/g, ' ').trim()
+  return plain.length > 180 ? `${plain.slice(0, 180)}…` : plain
+}
+
 onMounted(async () => {
+  applyTheme()
   await refresh()
-  await loadShortcut()
-  const window = getCurrentWindow()
-  await window.onDragDropEvent((event) => {
+  await loadShortcutAndPreferences()
+
+  const tauriWindow = getCurrentWindow()
+  unlisteners.push(await tauriWindow.onDragDropEvent((event) => {
     if (event.payload.type === 'over') dragActive.value = true
     if (event.payload.type === 'leave') dragActive.value = false
     if (event.payload.type === 'drop') handleDrop(event.payload.paths)
-  })
-
-  await listen('appwarden://focus-search', () => {
-    requestAnimationFrame(() => {
-      searchInput.value?.focus()
-      searchInput.value?.select()
-    })
-  })
+  }))
+  unlisteners.push(await listen('appwarden://focus-search', () => {
+    requestAnimationFrame(() => searchInput.value?.focus())
+  }))
 
   globalThis.addEventListener('keydown', onGlobalKeydown)
-  globalThis.addEventListener('beforeunload', () => {
-    globalThis.removeEventListener('keydown', onGlobalKeydown)
-  })
-  globalThis.addEventListener('blur', () => {
-    if (hideOnBlur.value) {
-      invoke('hide_window')
-    }
-  })
+  const media = window.matchMedia('(prefers-color-scheme: dark)')
+  media.addEventListener('change', applyTheme)
+  ;(window as unknown as { __appwardenThemeMedia?: MediaQueryList }).__appwardenThemeMedia = media
+
+  if (autoCheckUpdates.value) {
+    window.setTimeout(() => checkForUpdate(false), 3500)
+  }
+})
+
+onUnmounted(() => {
+  globalThis.removeEventListener('keydown', onGlobalKeydown)
+  unlisteners.forEach(unlisten => unlisten())
+  const media = (window as unknown as { __appwardenThemeMedia?: MediaQueryList }).__appwardenThemeMedia
+  media?.removeEventListener('change', applyTheme)
 })
 </script>
 
 <template>
-  <main class="min-h-screen bg-[#0b0d10] text-slate-200">
-    <div class="mx-auto max-w-[1200px] px-5 py-5">
-      <header class="mb-4 flex items-center gap-3">
-        <div class="grid h-10 w-10 place-items-center rounded-xl border border-cyan-400/20 bg-cyan-400/10 text-cyan-300">
-          <span class="text-lg font-bold">A</span>
-        </div>
-        <div class="mr-auto">
-          <h1 class="text-lg font-semibold text-white">AppWarden</h1>
-          <p class="text-xs text-slate-500">{{ status }}</p>
-        </div>
-        <input
-          ref="searchInput"
-          v-model="search"
-          class="w-72 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-sm outline-none focus:border-cyan-400/50"
-          placeholder="搜索应用或发布者"
-        />
-        <button class="rounded-lg border border-white/10 px-3 py-2 text-sm hover:bg-white/5" @click="settingsOpen = !settingsOpen">
-          快捷键
+  <div class="app-shell">
+    <aside class="sidebar">
+      <button class="brand" @click="page = 'apps'">
+        <span class="brand-mark">A</span>
+        <span>
+          <strong>AppWarden</strong>
+          <small>应用管理</small>
+        </span>
+      </button>
+
+      <nav class="nav-list">
+        <button :class="{ active: page === 'apps' }" @click="page = 'apps'">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>全部应用</span>
+          <b>{{ apps.length }}</b>
         </button>
-        <button class="rounded-lg border border-white/10 px-3 py-2 text-sm hover:bg-white/5" :disabled="busy" @click="refresh">
-          刷新
+        <button :class="{ active: page === 'locked' }" @click="page = 'locked'">
+          <svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+          <span>已锁定</span>
+          <b>{{ lockedCount }}</b>
         </button>
+        <button :class="{ active: page === 'logs' }" @click="page = 'logs'">
+          <svg viewBox="0 0 24 24"><path d="M6 3h12v18H6z"/><path d="M9 7h6M9 11h6M9 15h4"/></svg>
+          <span>卸载记录</span>
+        </button>
+      </nav>
+
+      <div class="nav-bottom">
+        <button :class="{ active: page === 'settings' }" @click="page = 'settings'">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.42 1.42-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.04 1.56V19.6h-2v-.08A1.7 1.7 0 0 0 12.34 18a1.7 1.7 0 0 0-1.88.34l-.06.06-1.42-1.42.06-.06A1.7 1.7 0 0 0 9.38 15a1.7 1.7 0 0 0-1.56-1.04H7.7v-2h.12A1.7 1.7 0 0 0 9.38 10.9a1.7 1.7 0 0 0-.34-1.88l-.06-.06 1.42-1.42.06.06A1.7 1.7 0 0 0 12.34 7a1.7 1.7 0 0 0 1.04-1.56V5.3h2v.14A1.7 1.7 0 0 0 16.44 7a1.7 1.7 0 0 0 1.88-.34l.06-.06 1.42 1.42-.06.06A1.7 1.7 0 0 0 19.4 10a1.7 1.7 0 0 0 1.56 1.04h.14v2h-.14A1.7 1.7 0 0 0 19.4 15z"/></svg>
+          <span>设置</span>
+        </button>
+        <button :class="{ active: page === 'about' }" @click="page = 'about'">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.01"/></svg>
+          <span>关于</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="workarea">
+      <header class="topbar">
+        <label class="search-box">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M16 16l5 5"/></svg>
+          <input ref="searchInput" v-model="search" placeholder="搜索应用、发布者或安装路径" />
+          <kbd>Ctrl K</kbd>
+        </label>
+        <div class="top-actions">
+          <button class="icon-button" title="刷新" :disabled="busy" @click="refresh">
+            <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.34 5.66"/><path d="M20 4v7h-7"/></svg>
+          </button>
+          <button class="icon-button" title="快捷键设置" @click="page = 'settings'">
+            <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></svg>
+          </button>
+        </div>
       </header>
 
-      <section v-if="settingsOpen" class="mb-4 rounded-xl border border-cyan-400/20 bg-cyan-400/[0.04] p-4">
-        <div class="flex items-start justify-between gap-4">
-          <div>
-            <h2 class="text-sm font-semibold text-white">全局快捷键</h2>
-            <p class="mt-1 text-xs text-slate-500">呼出或隐藏 AppWarden，不监听其他按键或输入内容。</p>
+      <main class="content">
+        <section v-if="updateInfo?.hasUpdate" class="update-banner">
+          <div class="update-icon">↑</div>
+          <div class="update-copy">
+            <strong>发现新版本 v{{ updateInfo.latestVersion }}</strong>
+            <p>{{ formatReleaseNotes(updateInfo.releaseNotes) || '更新已发布，查看 Release 了解详细内容。' }}</p>
           </div>
-          <button class="text-xs text-slate-500 hover:text-slate-300" @click="settingsOpen = false">关闭</button>
-        </div>
-
-        <div class="mt-4 flex flex-wrap items-center gap-2">
-          <button
-            class="min-w-32 rounded-lg border px-3 py-2 text-sm"
-            :class="recordingShortcut ? 'border-cyan-300 bg-cyan-400/10 text-cyan-300' : 'border-white/10 bg-white/[0.04] text-white'"
-            @click="recordingShortcut = true"
-          >
-            {{ recordingShortcut ? '请按下组合键…' : shortcutDisplay }}
-          </button>
-          <button class="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-300 hover:bg-white/5" @click="saveShortcut('Super+Y')">
-            恢复默认（Win+Y）
-          </button>
-        </div>
-
-        <div v-if="!shortcutStatus.toLowerCase().includes('已注册') && shortcutStatus" class="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[0.05] px-3 py-2 text-xs text-amber-200">
-          {{ shortcutStatus }}
-        </div>
-        <p v-else class="mt-3 text-xs" :class="shortcutStatus ? 'text-emerald-300' : 'text-slate-500'">
-          {{ shortcutStatus || '正在检查快捷键状态…' }}
-        </p>
-
-        <div class="mt-3 flex flex-wrap gap-2">
-          <span class="py-2 text-xs text-slate-500">推荐快捷键：</span>
-          <button
-            v-for="item in recommendedShortcuts"
-            :key="item"
-            class="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-300 hover:bg-white/5"
-            @click="saveShortcut(item)"
-          >
-            {{ item }}
-          </button>
-        </div>
-
-        <label class="mt-4 flex items-center gap-2 text-xs text-slate-300">
-          <input v-model="hideOnBlur" type="checkbox" class="accent-cyan-400" @change="toggleHideOnBlur" />
-          失焦自动隐藏
-        </label>
-      </section>
-
-      <section
-        class="mb-4 rounded-xl border border-dashed px-5 py-4 text-center transition"
-        :class="dragActive ? 'border-cyan-300 bg-cyan-400/10' : 'border-white/10 bg-white/[0.025]'"
-        @dragenter.prevent="dragActive = true"
-        @dragleave.prevent="dragActive = false"
-        @dragover.prevent
-      >
-        <div class="text-sm font-medium" :class="dragActive ? 'text-cyan-300' : 'text-slate-300'">
-          将 .lnk 或 .exe 拖到这里锁定
-        </div>
-        <div class="mt-1 text-xs text-slate-500">拖入后会解析目标程序并保存到本地锁定列表</div>
-      </section>
-
-      <div class="grid gap-4" :class="residuals.length ? 'lg:grid-cols-[minmax(0,1fr)_340px]' : ''">
-        <section class="overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.025]">
-          <div class="max-h-[430px] overflow-y-auto">
-            <article
-              v-for="app in filteredApps"
-              :key="app.id"
-              class="flex items-center gap-3 border-b border-white/[0.06] px-4 py-3 last:border-0"
-            >
-              <div class="grid h-10 w-10 shrink-0 place-items-center rounded-lg border border-white/10 bg-white/[0.04] text-sm font-bold text-slate-300">
-                {{ app.name.slice(0, 1).toUpperCase() }}
-              </div>
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-2">
-                  <h2 class="truncate text-sm font-medium text-white">{{ app.name }}</h2>
-                  <span v-if="app.isLocked" class="rounded bg-cyan-400/10 px-1.5 py-0.5 text-[10px] text-cyan-300">已锁定</span>
-                  <span class="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
-                    {{ app.source === 'manual' ? '手动' : '注册表' }}
-                  </span>
-                </div>
-                <p class="mt-1 truncate text-xs text-slate-500">
-                  {{ app.publisher || '未知发布者' }} · {{ formatSize(app.sizeKb) }}
-                </p>
-              </div>
-              <div class="flex shrink-0 gap-1.5">
-                <button class="rounded-md px-2 py-1.5 text-xs text-slate-300 hover:bg-white/[0.06]" :disabled="busy" @click="normalUninstall(app)">卸载</button>
-                <button class="rounded-md px-2 py-1.5 text-xs text-red-300 hover:bg-red-400/10" :disabled="busy" @click="forceUninstall(app)">强制卸载</button>
-                <button class="rounded-md px-2 py-1.5 text-xs text-slate-400 hover:bg-white/[0.06]" @click="openLocation(app)">位置</button>
-                <button v-if="app.isLocked" class="rounded-md px-2 py-1.5 text-xs text-slate-500 hover:bg-white/[0.06]" @click="unlock(app)">解除锁定</button>
-              </div>
-            </article>
-            <div v-if="!filteredApps.length" class="py-16 text-center text-sm text-slate-500">没有匹配的应用</div>
+          <div class="update-actions">
+            <button class="secondary" @click="ignoreUpdate">忽略此版本</button>
+            <button class="primary" @click="openRelease">下载更新</button>
+            <button class="icon-button" title="关闭提示" @click="updateInfo = { ...updateInfo, hasUpdate: false }">×</button>
           </div>
         </section>
 
-        <aside v-if="residuals.length" class="rounded-xl border border-white/[0.08] bg-white/[0.025] p-3">
-          <div class="mb-3 flex items-center justify-between">
-            <h2 class="text-sm font-semibold text-white">残留清理</h2>
-            <button class="rounded-md bg-red-500/15 px-2 py-1 text-xs text-red-300" :disabled="busy" @click="cleanup">清理已选</button>
-          </div>
-          <label v-for="item in residuals" :key="item.path" class="mb-2 flex gap-2 rounded-lg px-2 py-2 hover:bg-white/[0.03]">
-            <input v-model="item.selected" type="checkbox" class="mt-0.5 accent-cyan-400" />
-            <div class="min-w-0">
-              <p class="text-xs text-slate-300">{{ item.description }}</p>
-              <p class="mt-0.5 truncate text-[11px] text-slate-500">{{ item.path }}</p>
+        <template v-if="page === 'apps' || page === 'locked'">
+          <div class="page-heading">
+            <div>
+              <p class="eyebrow">{{ page === 'locked' ? '管理记录' : '应用管理' }}</p>
+              <h1>{{ page === 'locked' ? '已锁定应用' : '已安装应用' }}</h1>
+              <p>{{ filteredApps.length }} 个应用 · 最后扫描 {{ lastScan || '尚未扫描' }}</p>
             </div>
+          </div>
+
+          <button
+            class="drop-strip"
+            :class="{ active: dragActive }"
+            @dragenter.prevent="dragActive = true"
+            @dragleave.prevent="dragActive = false"
+            @dragover.prevent
+          >
+            <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>
+            <span>
+              <strong>将桌面快捷方式（.lnk）或 .exe 拖到这里锁定</strong>
+              <small>优先使用 .lnk，可解析真实目标程序</small>
+            </span>
+          </button>
+
+          <section class="app-table">
+            <div class="table-head">
+              <span>应用</span>
+              <span>发布者</span>
+              <span>大小</span>
+              <span>来源</span>
+              <span>状态</span>
+              <span>操作</span>
+            </div>
+            <button
+              v-for="app in filteredApps"
+              :key="app.id"
+              class="app-row"
+              :class="{ selected: selectedAppId === app.id }"
+              @click="selectedAppId = app.id"
+            >
+              <span class="app-name">
+                <span class="app-icon">{{ app.name.slice(0, 1).toUpperCase() }}</span>
+                <span>
+                  <strong>{{ app.name }}</strong>
+                  <small>{{ app.installLocation || app.exePath || '位置未知' }}</small>
+                </span>
+              </span>
+              <span class="muted">{{ app.publisher || '未知发布者' }}</span>
+              <span class="muted">{{ app.sizeKb ? formatSize(app.sizeKb) : '未知大小' }}</span>
+              <span><em class="source-tag">{{ app.source === 'manual' ? '手动锁定' : '注册表' }}</em></span>
+              <span class="status-dot">
+                <i :class="{ locked: app.isLocked }"></i>
+                {{ app.isLocked ? '已锁定' : '未锁定' }}
+              </span>
+              <span class="row-actions" @click.stop>
+                <button title="普通卸载" :disabled="busy" @click="normalUninstall(app)">卸载</button>
+                <button class="danger" title="强制卸载" :disabled="busy" @click="forceUninstall(app)">强制卸载</button>
+                <button title="打开安装位置" @click="openLocation(app)">
+                  <svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/></svg>
+                </button>
+                <button v-if="app.isLocked" class="unlock" title="解除锁定" @click="unlock(app)">解除锁定</button>
+              </span>
+            </button>
+            <div v-if="!filteredApps.length" class="empty-state">
+              <strong>没有匹配的应用</strong>
+              <span>尝试修改搜索条件或拖入桌面快捷方式。</span>
+            </div>
+          </section>
+        </template>
+
+        <template v-else-if="page === 'logs'">
+          <div class="page-heading">
+            <div><p class="eyebrow">操作历史</p><h1>卸载记录与日志</h1><p>最近 {{ recentLogs.length }} 条本次会话记录</p></div>
+          </div>
+          <section class="log-panel">
+            <div v-for="(line, index) in recentLogs" :key="index" class="log-line">
+              <span>{{ String(recentLogs.length - index).padStart(3, '0') }}</span>
+              <code>{{ line }}</code>
+            </div>
+            <div v-if="!recentLogs.length" class="empty-state"><strong>暂无日志</strong><span>执行卸载或锁定操作后会显示在这里。</span></div>
+          </section>
+        </template>
+
+        <template v-else-if="page === 'settings'">
+          <div class="page-heading">
+            <div><p class="eyebrow">偏好与行为</p><h1>设置</h1><p>外观、快捷键与更新检测</p></div>
+          </div>
+
+          <section class="settings-grid">
+            <article class="settings-card">
+              <h2>外观</h2>
+              <label>
+                <span>主题</span>
+                <select v-model="theme" @change="savePreferences">
+                  <option value="system">跟随系统</option>
+                  <option value="dark">深色</option>
+                  <option value="light">浅色</option>
+                </select>
+              </label>
+              <label class="switch-row">
+                <span><strong>毛玻璃效果</strong><small>侧边栏和卡片使用半透明效果</small></span>
+                <input v-model="backdropBlur" type="checkbox" @change="savePreferences" />
+              </label>
+            </article>
+
+            <article class="settings-card">
+              <h2>全局快捷键</h2>
+              <div class="shortcut-row">
+                <button
+                  class="shortcut-key"
+                  :class="{ recording: recordingShortcut }"
+                  @click="recordingShortcut = true"
+                >{{ recordingShortcut ? '请按下组合键…' : shortcutDisplay }}</button>
+                <button class="secondary" @click="saveShortcut('Super+Y')">恢复默认（Win+Y）</button>
+              </div>
+              <p class="setting-status">{{ shortcutStatus || '正在检查快捷键状态…' }}</p>
+              <div class="recommended">
+                <span>推荐：</span>
+                <button v-for="item in recommendedShortcuts" :key="item" @click="saveShortcut(item)">{{ item }}</button>
+              </div>
+              <label class="switch-row">
+                <span><strong>失焦自动隐藏</strong><small>窗口失去焦点时自动隐藏</small></span>
+                <input v-model="hideOnBlur" type="checkbox" @change="toggleHideOnBlur" />
+              </label>
+            </article>
+
+            <article class="settings-card">
+              <h2>软件更新</h2>
+              <label class="switch-row">
+                <span><strong>启动时自动检查更新</strong><small>启动 3～5 秒后静默检查一次</small></span>
+                <input v-model="autoCheckUpdates" type="checkbox" @change="savePreferences" />
+              </label>
+              <label>
+                <span>忽略版本</span>
+                <input v-model="ignoredVersion" placeholder="例如 0.0.2" @change="savePreferences" />
+              </label>
+              <button class="primary" :disabled="updateChecking" @click="checkForUpdate(true)">
+                {{ updateChecking ? '正在检查…' : '检查更新' }}
+              </button>
+            </article>
+
+            <article class="settings-card">
+              <h2>重置</h2>
+              <p class="muted">恢复主题、毛玻璃、全局快捷键、失焦和更新偏好。</p>
+              <button class="secondary" @click="restoreDefaults">恢复默认设置</button>
+            </article>
+          </section>
+        </template>
+
+        <template v-else-if="page === 'about'">
+          <div class="page-heading">
+            <div><p class="eyebrow">关于 AppWarden</p><h1>应用管理与强制卸载工具</h1><p>Windows 11 精简桌面工具</p></div>
+          </div>
+          <section class="about-grid">
+            <article class="about-card">
+              <div class="about-mark">A</div>
+              <div>
+                <h2>AppWarden</h2>
+                <p>轻量、快速地管理已安装应用、锁定桌面快捷方式，并提供受控的强制卸载与残留清理。</p>
+              </div>
+            </article>
+            <article class="settings-card">
+              <h2>版本信息</h2>
+              <dl>
+                <div><dt>当前版本</dt><dd>v{{ updateInfo?.currentVersion || currentVersion }}</dd></div>
+                <div><dt>最新版本</dt><dd>{{ updateInfo?.latestVersion ? `v${updateInfo.latestVersion}` : '尚未检查' }}</dd></div>
+                <div><dt>检查时间</dt><dd>{{ updateInfo?.checkedAt ? new Date(updateInfo.checkedAt).toLocaleString() : '尚未检查' }}</dd></div>
+              </dl>
+              <button class="primary" :disabled="updateChecking" @click="checkForUpdate(true)">
+                {{ updateChecking ? '正在检查…' : '检查更新' }}
+              </button>
+              <p v-if="updateMessage" class="setting-status">{{ updateMessage }}</p>
+            </article>
+            <article class="settings-card">
+              <h2>链接</h2>
+              <button class="link-button" @click="openGithubRepository">打开 GitHub 仓库</button>
+              <button class="link-button" @click="openRelease" :disabled="!updateInfo?.releaseUrl">打开最新 Release</button>
+              <p class="license">开源协议：MIT</p>
+            </article>
+          </section>
+        </template>
+
+        <aside v-if="residuals.length" class="residual-panel">
+          <div class="residual-head"><h2>残留清理</h2><button class="danger" :disabled="busy" @click="cleanup">清理已选</button></div>
+          <label v-for="item in residuals" :key="item.path">
+            <input v-model="item.selected" type="checkbox" />
+            <span><strong>{{ item.description }}</strong><small>{{ item.path }}</small></span>
           </label>
         </aside>
-      </div>
+      </main>
 
-      <section v-if="logs.length" class="mt-4 rounded-xl border border-white/[0.08] bg-black/20 p-3">
-        <h2 class="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">操作日志</h2>
-        <div class="max-h-28 overflow-y-auto font-mono text-[11px] leading-5 text-slate-400">
-          <div v-for="(line, index) in logs.slice(-50)" :key="index">{{ line }}</div>
-        </div>
-      </section>
+      <footer class="statusbar">
+        <span>v{{ currentVersion }}</span>
+        <span>{{ apps.length }} 个应用</span>
+        <span>{{ lockedCount }} 个已锁定</span>
+        <span v-if="updateInfo?.hasUpdate" class="update-status" @click="page = 'about'">有新版本 v{{ updateInfo.latestVersion }}</span>
+        <span v-else class="update-status">{{ updateMessage || '更新状态正常' }}</span>
+        <span class="admin"><i></i>管理员</span>
+      </footer>
     </div>
-  </main>
+  </div>
 </template>

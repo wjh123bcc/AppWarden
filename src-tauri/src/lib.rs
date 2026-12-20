@@ -46,6 +46,11 @@ pub fn run() {
             commands::global_shortcut::set_hide_on_blur,
             commands::global_shortcut::toggle_window_visibility,
             commands::global_shortcut::hide_window,
+            commands::global_shortcut::get_app_preferences,
+            commands::global_shortcut::set_update_preferences,
+            commands::update::check_for_update,
+            commands::update::ignore_update,
+            commands::update::open_release_page,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

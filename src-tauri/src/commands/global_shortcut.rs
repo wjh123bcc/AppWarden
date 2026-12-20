@@ -8,9 +8,14 @@ pub const DEFAULT_SHORTCUT: &str = "Super+Y";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct AppConfig {
     pub global_shortcut: String,
     pub hide_on_blur: bool,
+    pub auto_check_updates: bool,
+    pub ignored_version: Option<String>,
+    pub theme: String,
+    pub backdrop_blur: bool,
 }
 
 impl Default for AppConfig {
@@ -18,6 +23,10 @@ impl Default for AppConfig {
         Self {
             global_shortcut: DEFAULT_SHORTCUT.to_string(),
             hide_on_blur: false,
+            auto_check_updates: true,
+            ignored_version: None,
+            theme: "system".to_string(),
+            backdrop_blur: false,
         }
     }
 }
@@ -157,6 +166,10 @@ pub fn set_global_shortcut(app: AppHandle, shortcut: String) -> Result<ShortcutS
         let config = AppConfig {
             global_shortcut: shortcut.clone(),
             hide_on_blur: old_config.hide_on_blur,
+            auto_check_updates: old_config.auto_check_updates,
+            ignored_version: old_config.ignored_version.clone(),
+            theme: old_config.theme.clone(),
+            backdrop_blur: old_config.backdrop_blur,
         };
         save_config(&app, &config)?;
         let state = app
@@ -182,6 +195,10 @@ pub fn set_global_shortcut(app: AppHandle, shortcut: String) -> Result<ShortcutS
             let config = AppConfig {
                 global_shortcut: shortcut.clone(),
                 hide_on_blur: old_config.hide_on_blur,
+                auto_check_updates: old_config.auto_check_updates,
+                ignored_version: old_config.ignored_version.clone(),
+                theme: old_config.theme.clone(),
+                backdrop_blur: old_config.backdrop_blur,
             };
             save_config(&app, &config)?;
             let state = app
@@ -249,6 +266,37 @@ pub fn hide_window(app: AppHandle) -> Result<(), String> {
         window.hide().map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_update_preferences(
+    app: AppHandle,
+    auto_check_updates: bool,
+    ignored_version: Option<String>,
+    theme: Option<String>,
+    backdrop_blur: Option<bool>,
+) -> Result<AppConfig, String> {
+    let mut config = load_config(&app);
+    config.auto_check_updates = auto_check_updates;
+    config.ignored_version = ignored_version;
+    if let Some(theme) = theme {
+        config.theme = theme;
+    }
+    if let Some(backdrop_blur) = backdrop_blur {
+        config.backdrop_blur = backdrop_blur;
+    }
+    save_config(&app, &config)?;
+    if let Some(state) = app.try_state::<SharedGlobalShortcutState>() {
+        if let Ok(mut state) = state.lock() {
+            state.config = config.clone();
+        }
+    }
+    Ok(config)
+}
+
+#[tauri::command]
+pub fn get_app_preferences(app: AppHandle) -> Result<AppConfig, String> {
+    Ok(load_config(&app))
 }
 
 pub fn display_shortcut(shortcut: &str) -> String {
