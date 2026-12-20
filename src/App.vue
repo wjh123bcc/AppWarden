@@ -82,6 +82,8 @@ interface AppPreferences {
   backdropBlur: boolean
 }
 
+const openMenuAppId = ref('')
+
 type Page = 'apps' | 'locked' | 'logs' | 'settings' | 'about'
 
 const apps = ref<AppItem[]>([])
@@ -673,12 +675,19 @@ onUnmounted(() => {
                 {{ app.isLocked ? '已锁定' : '未锁定' }}
               </span>
               <span class="row-actions" @click.stop>
-                <button title="普通卸载" :disabled="busy" @click="normalUninstall(app)">卸载</button>
-                <button class="danger" title="强制卸载" :disabled="busy" @click="forceUninstall(app)">强制卸载</button>
-                <button title="打开安装位置" @click="openLocation(app)">
-                  <svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/></svg>
-                </button>
-                <button v-if="app.isLocked" class="unlock" title="解除锁定" @click="unlock(app)">解除锁定</button>
+                <button class="danger uninstall-main" title="强制卸载" :disabled="busy" @click="forceUninstall(app)">卸载</button>
+                <div class="row-menu">
+                  <button
+                    class="menu-trigger"
+                    title="更多操作"
+                    @click.stop="openMenuAppId = openMenuAppId === app.id ? '' : app.id"
+                  >•••</button>
+                  <div v-if="openMenuAppId === app.id" class="menu-popup">
+                    <button :disabled="busy" @click="openMenuAppId = ''; normalUninstall(app)">普通卸载</button>
+                    <button @click="openMenuAppId = ''; openLocation(app)">打开安装位置</button>
+                    <button v-if="app.isLocked" @click="openMenuAppId = ''; unlock(app)">解除锁定</button>
+                  </div>
+                </div>
               </span>
             </button>
             <div v-if="!filteredApps.length" class="empty-state">
