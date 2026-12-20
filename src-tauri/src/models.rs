@@ -62,4 +62,16 @@ pub struct UninstallResult {
     pub message: String,
     pub logs: Vec<String>,
     pub residuals: Vec<ResidualItem>,
+    pub plan: Option<UninstallPlan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallPlan {
+    pub program: String,
+    pub args: String,
+    pub kind: String,
+    pub source: String,
+    pub requires_admin: bool,
+    pub candidates: Vec<String>,
 }

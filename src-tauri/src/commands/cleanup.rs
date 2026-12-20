@@ -57,6 +57,14 @@ pub fn scan_residuals(app: &AppItem) -> Vec<ResidualItem> {
             selected: false,
         });
     }
+    items.extend(crate::win::service::find_residual_services(
+        &app.name,
+        app.install_location.as_deref(),
+    ));
+    items.extend(crate::win::task::find_residual_tasks(
+        &app.name,
+        app.install_location.as_deref(),
+    ));
     items
 }
 
@@ -96,6 +104,38 @@ pub fn cleanup_residuals(items: Vec<ResidualItem>) -> Result<Vec<String>, String
                 }
             }
             "registry" => logs.push(format!("注册表项需由 Windows 注册表清理流程确认：{}", item.path)),
+            "service" => {
+                match std::process::Command::new("sc.exe")
+                    .args(["delete", &item.path])
+                    .output()
+                {
+                    Ok(output) if output.status.success() => {
+                        logs.push(format!("已删除残留服务：{}", item.path));
+                    }
+                    Ok(output) => logs.push(format!(
+                        "删除残留服务 {} 失败：{}",
+                        item.path,
+                        String::from_utf8_lossy(&output.stdout).trim()
+                    )),
+                    Err(error) => logs.push(format!("删除残留服务 {} 失败：{error}", item.path)),
+                }
+            }
+            "task" => {
+                match std::process::Command::new("schtasks.exe")
+                    .args(["/delete", "/tn", &item.path, "/f"])
+                    .output()
+                {
+                    Ok(output) if output.status.success() => {
+                        logs.push(format!("已删除残留计划任务：{}", item.path));
+                    }
+                    Ok(output) => logs.push(format!(
+                        "删除残留计划任务 {} 失败：{}",
+                        item.path,
+                        String::from_utf8_lossy(&output.stdout).trim()
+                    )),
+                    Err(error) => logs.push(format!("删除残留计划任务 {} 失败：{error}", item.path)),
+                }
+            }
             _ => {}
         }
     }

@@ -122,16 +122,123 @@ pub fn build_uninstall_command(app: &AppItem) -> Result<(String, String), String
     Ok((exe, args))
 }
 
+#[tauri::command]
+pub fn build_uninstall_plan(
+    app: AppItem,
+    custom_command: Option<String>,
+    try_candidates: Option<bool>,
+) -> Result<crate::models::UninstallPlan, String> {
+    let try_candidates = try_candidates.unwrap_or(true);
+    let (command, source) = if let Some(custom) = custom_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        (custom.to_string(), "自定义命令")
+    } else if let Some(command) = resolve_uninstall_command(&app) {
+        let source = if app
+            .quiet_uninstall_string
+            .as_deref()
+            .filter(|value| command_is_available(value))
+            .is_some()
+        {
+            "静默卸载项"
+        } else if app
+            .uninstall_string
+            .as_deref()
+            .filter(|value| command_is_available(value))
+            .is_some()
+        {
+            "注册表卸载项"
+        } else {
+            "安装目录卸载程序"
+        };
+        (command, source)
+    } else {
+        return Err("未找到可用卸载器：注册表命令已失效，安装目录中也没有可识别的卸载程序。可在高级选项中填写自定义卸载命令。".to_string());
+    };
+
+    let (mut program, args) = parse_executable(&command);
+    let lower = command.to_lowercase();
+    let kind = if lower.contains("msiexec") {
+        "MSI"
+    } else if lower.contains("nsis") || lower.ends_with("\\uninst.exe") {
+        "NSIS"
+    } else if lower.contains("inno") || lower.ends_with("\\unins000.exe") {
+        "Inno Setup"
+    } else {
+        "自研卸载器"
+    };
+
+    let candidates = if try_candidates {
+        match kind {
+            "MSI" => {
+                let guid = guid_from_command(&command);
+                if let Some(guid) = guid {
+                    vec![format!("{} /x {} /qn /norestart", program, guid)]
+                } else {
+                    vec![format!("{} /qn /norestart", program)]
+                }
+            }
+            "NSIS" => vec![
+                format!("{program} /S"),
+                format!("{program} /silent"),
+                format!("{program} --silent"),
+                format!("{program}"),
+            ],
+            "Inno Setup" => vec![
+                format!("{program} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"),
+                format!("{program} /S"),
+                format!("{program}"),
+            ],
+            _ => vec![
+                format!("{program} /S"),
+                format!("{program} /s"),
+                format!("{program} /silent"),
+                format!("{program} /quiet"),
+                format!("{program} --silent"),
+                format!("{program} --quiet"),
+                format!("{program} /uninstall /S"),
+                format!("{program} /uninstall /silent"),
+                format!("{program}"),
+            ],
+        }
+    } else {
+        vec![format!(
+            "{}{}",
+            program,
+            if args.is_empty() { String::new() } else { format!(" {args}") }
+        )]
+    };
+
+    if let Some(guid) = guid_from_command(&command) {
+        if kind == "MSI" {
+            program = "msiexec.exe".to_string();
+        }
+    }
+
+    Ok(crate::models::UninstallPlan {
+        program,
+        args,
+        kind: kind.to_string(),
+        source: source.to_string(),
+        requires_admin: true,
+        candidates,
+    })
+}
+
 fn resolve_uninstall_command(app: &AppItem) -> Option<String> {
     if let Some(command) = app.quiet_uninstall_string
         .as_deref()
         .filter(|s| !s.trim().is_empty())
+        && command_is_available(command)
     {
         return Some(command.to_string());
     }
     if let Some(command) = app.uninstall_string
         .as_deref()
         .filter(|s| !s.trim().is_empty())
+        && command_is_available(command)
     {
         return Some(command.to_string());
     }
@@ -142,6 +249,25 @@ fn resolve_uninstall_command(app: &AppItem) -> Option<String> {
     }
 
     find_uninstaller_in_install_location(app.install_location.as_deref())
+}
+
+fn command_is_available(command: &str) -> bool {
+    let lower = command.trim().to_lowercase();
+    if lower.starts_with("msiexec") {
+        return true;
+    }
+    let (program, _) = parse_executable(command);
+    if program.is_empty() {
+        return false;
+    }
+    if std::path::Path::new(&program).is_file() {
+        return true;
+    }
+    std::process::Command::new("where.exe")
+        .arg(&program)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 fn find_registry_uninstall_command(app: &AppItem) -> Option<String> {
@@ -179,11 +305,11 @@ fn find_registry_uninstall_command(app: &AppItem) -> Option<String> {
 
             if name_match || location_match || icon_match {
                 let quiet: String = key.get_value("QuietUninstallString").unwrap_or_default();
-                if !quiet.trim().is_empty() {
+                if !quiet.trim().is_empty() && command_is_available(&quiet) {
                     return Some(quiet);
                 }
                 let command: String = key.get_value("UninstallString").unwrap_or_default();
-                if !command.trim().is_empty() {
+                if !command.trim().is_empty() && command_is_available(&command) {
                     return Some(command);
                 }
             }
@@ -252,11 +378,10 @@ fn split_command_args(args: &str) -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn uninstall_app(app: AppItem) -> Result<UninstallResult, String> {
+pub fn uninstall_app(app: AppItem, custom_command: Option<String>) -> Result<UninstallResult, String> {
     let mut logs = vec![format!("开始普通卸载：{}", app.name)];
-    let command = resolve_uninstall_command(&app)
-        .ok_or("未找到普通卸载命令；已尝试注册表卸载项和安装目录中的卸载程序")?;
-    let (exe, args) = parse_executable(&command);
+    let plan = build_uninstall_plan(app.clone(), custom_command, Some(false))?;
+    let (exe, args) = (plan.program.clone(), plan.args.clone());
     logs.push(format!("卸载命令：{} {}", exe, args));
 
     let mut process = Command::new(&exe);
@@ -272,11 +397,16 @@ pub fn uninstall_app(app: AppItem) -> Result<UninstallResult, String> {
         message: "普通卸载器已启动，请在卸载器中确认".to_string(),
         logs,
         residuals: Vec::new(),
+        plan: Some(plan),
     })
 }
 
 #[tauri::command]
-pub fn force_uninstall(app: AppItem) -> Result<UninstallResult, String> {
+pub fn force_uninstall(
+    app: AppItem,
+    custom_command: Option<String>,
+    try_candidates: Option<bool>,
+) -> Result<UninstallResult, String> {
     let mut logs = Vec::new();
     logs.push(format!("开始处理：{}", app.name));
 
@@ -285,38 +415,87 @@ pub fn force_uninstall(app: AppItem) -> Result<UninstallResult, String> {
         app.install_location.as_deref(),
     );
     logs.extend(process_logs);
+    logs.extend(crate::win::service::stop_related_services(
+        &app.name,
+        app.install_location.as_deref(),
+    ));
+    logs.extend(crate::win::task::disable_related_tasks(
+        &app.name,
+        app.install_location.as_deref(),
+    ));
 
-    let (exe, args) = build_uninstall_command(&app)?;
-    logs.push(format!("卸载命令：{} {}", exe, args));
+    let plan = build_uninstall_plan(app.clone(), custom_command, try_candidates)?;
+    let candidates = plan.candidates.clone();
+    let mut pid = None;
+    let mut timed_out = false;
+    let mut residuals = Vec::new();
 
-    let mut command = Command::new(&exe);
-    for arg in split_command_args(&args) { command.arg(arg); }
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for (index, candidate) in candidates.iter().enumerate() {
+        let (exe, args) = parse_executable(candidate);
+        logs.push(format!(
+            "尝试卸载参数 {}/{}：{} {}",
+            index + 1,
+            candidates.len(),
+            exe,
+            args
+        ));
+        if exe.is_empty() || (!PathBuf::from(&exe).is_file() && exe.to_lowercase() != "msiexec.exe") {
+            logs.push(format!("卸载程序不存在或不可执行：{exe}"));
+            continue;
+        }
 
-    let mut child = command.spawn().map_err(|e| format!("无法启动卸载器：{e}"))?;
-    let pid = child.id();
-    logs.push(format!("卸载器进程 PID：{pid}"));
+        let mut command = Command::new(&exe);
+        for arg in split_command_args(&args) { command.arg(arg); }
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 
-    let started = Instant::now();
-    loop {
-        let _ = crate::win::window::suppress_uninstall_windows();
-        if let Ok(Some(status)) = child.try_wait() {
-            logs.push(format!("卸载器已退出，状态：{}", status));
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                logs.push(format!("启动卸载器失败：{error}"));
+                continue;
+            }
+        };
+        pid = Some(child.id());
+        logs.push(format!("卸载器进程 PID：{}", child.id()));
+
+        let started = Instant::now();
+        loop {
+            logs.extend(crate::win::window::suppress_uninstall_windows(
+                child.id(),
+                app.install_location.as_deref(),
+            ));
+            if let Ok(Some(status)) = child.try_wait() {
+                logs.push(format!("卸载器已退出，状态：{}", status));
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(300) {
+                logs.push("卸载已超时，已停止自动点击弹窗；请手动完成或重试".to_string());
+                timed_out = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        thread::sleep(Duration::from_secs(3));
+        residuals = crate::commands::cleanup::scan_residuals(&app);
+        if residuals.is_empty() && !timed_out {
+            logs.push("卸载完成且未发现目录、卸载项残留".to_string());
             break;
         }
-        if started.elapsed() > Duration::from_secs(300) {
-            logs.push("卸载已超时，未再强制结束卸载器".to_string());
+        if timed_out {
             break;
         }
-        thread::sleep(Duration::from_millis(100));
     }
 
-    let residuals = crate::commands::cleanup::scan_residuals(&app);
+    if residuals.is_empty() {
+        residuals = crate::commands::cleanup::scan_residuals(&app);
+    }
     Ok(UninstallResult {
         success: true,
-        pid: Some(pid),
+        pid,
         message: "卸载流程已结束，请确认残留并手动清理".to_string(),
         logs,
         residuals,
+        plan: Some(plan),
     })
 }

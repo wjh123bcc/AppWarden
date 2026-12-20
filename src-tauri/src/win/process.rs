@@ -9,7 +9,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
-    OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
 const PROTECTED: [&str; 18] = [
@@ -52,10 +53,35 @@ pub fn terminate_related(app_name: &str, install_location: Option<&str>) -> Vec<
                     process_name.contains(&name_hint) ||
                     process_name.rsplit(['\\', '/']).next().unwrap_or("").contains(&name_hint)
                 );
+                let mut exe_path = String::new();
+                if let Ok(handle) = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    BOOL::from(false),
+                    pid,
+                ) {
+                    let mut buffer = [0u16; 260];
+                    let mut size = buffer.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        handle,
+                        PROCESS_NAME_FORMAT(0),
+                        windows_core::PWSTR(buffer.as_mut_ptr()),
+                        &mut size,
+                    ).is_ok() {
+                        exe_path = String::from_utf16_lossy(&buffer[..size as usize]);
+                    }
+                    let _ = CloseHandle(handle);
+                }
+                let location_match = install_location
+                    .map(|location| {
+                        let location = location.replace('/', "\\").to_lowercase();
+                        !location.is_empty()
+                            && exe_path.to_lowercase().starts_with(&location)
+                    })
+                    .unwrap_or(false);
                 let is_360 = ["360", "qhsafe", "qhtray", "bdagent", "qhsrv"]
                     .iter().any(|hint| process_name.contains(hint));
 
-                if (name_match || is_360) && killed.insert(pid) {
+                if (location_match || name_match || is_360) && killed.insert(pid) {
                     if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, BOOL::from(false), pid) {
                         if TerminateProcess(handle, 1).is_ok() {
                             logs.push(format!("已结束进程 {} ({pid})", process_name));

@@ -41,6 +41,16 @@ interface UninstallResult {
   message: string
   logs: string[]
   residuals: ResidualItem[]
+  plan?: UninstallPlan
+}
+
+interface UninstallPlan {
+  program: string
+  args: string
+  kind: string
+  source: string
+  requiresAdmin: boolean
+  candidates: string[]
 }
 
 interface ShortcutStatus {
@@ -100,6 +110,10 @@ const updateInfo = ref<UpdateInfo | null>(null)
 const updateChecking = ref(false)
 const updateMessage = ref('')
 const unlisteners: UnlistenFn[] = []
+const confirmApp = ref<AppItem | null>(null)
+const uninstallPlan = ref<UninstallPlan | null>(null)
+const customCommand = ref('')
+const tryCandidates = ref(true)
 
 const currentVersion = packageInfo.version
 const recentLogs = computed(() => logs.value.slice(-100).reverse())
@@ -199,7 +213,7 @@ async function normalUninstall(app: AppItem) {
   busy.value = true
   status.value = `正在卸载 ${app.name}`
   try {
-    const result = await invoke<UninstallResult>('uninstall_app', { app })
+    const result = await invoke<UninstallResult>('uninstall_app', { app, customCommand: null })
     logs.value = [...logs.value, ...result.logs]
     status.value = result.message
   } catch (error) {
@@ -210,20 +224,58 @@ async function normalUninstall(app: AppItem) {
 }
 
 async function forceUninstall(app: AppItem) {
-  if (!window.confirm(`强制卸载“${app.name}”？\n\n将结束相关进程、尝试静默卸载，并关闭阻挠窗口。卸载后残留必须二次确认。`)) return
+  confirmApp.value = app
+  customCommand.value = ''
+  tryCandidates.value = true
+  uninstallPlan.value = null
+  try {
+    uninstallPlan.value = await invoke<UninstallPlan>('build_uninstall_plan', {
+      app,
+      customCommand: null,
+      tryCandidates: true,
+    })
+  } catch (error) {
+    logs.value.push(String(error))
+  }
+}
+
+async function refreshUninstallPlan() {
+  if (!confirmApp.value) return
+  try {
+    uninstallPlan.value = await invoke<UninstallPlan>('build_uninstall_plan', {
+      app: confirmApp.value,
+      customCommand: customCommand.value.trim() || null,
+      tryCandidates: tryCandidates.value,
+    })
+  } catch (error) {
+    uninstallPlan.value = null
+    logs.value.push(String(error))
+  }
+}
+
+async function executeForceUninstall() {
+  if (!confirmApp.value) return
+  const app = confirmApp.value
+  if (!window.confirm(`再次确认：强制卸载“${app.name}”？将结束相关进程和服务并尝试静默卸载。`)) return
   busy.value = true
   status.value = `正在强制卸载 ${app.name}`
   residuals.value = []
   try {
-    const result = await invoke<UninstallResult>('force_uninstall', { app })
+    const result = await invoke<UninstallResult>('force_uninstall', {
+      app,
+      customCommand: customCommand.value.trim() || null,
+      tryCandidates: tryCandidates.value,
+    })
     logs.value = [...logs.value, ...result.logs]
     residuals.value = result.residuals
+    if (result.plan) uninstallPlan.value = result.plan
     status.value = result.message
   } catch (error) {
     logs.value.push(String(error))
     status.value = '强制卸载失败'
   } finally {
     busy.value = false
+    confirmApp.value = null
   }
 }
 
@@ -523,6 +575,34 @@ onUnmounted(() => {
       </header>
 
       <main class="content">
+        <section v-if="confirmApp" class="force-confirm">
+          <div class="force-confirm-head">
+            <div>
+              <p class="eyebrow">危险操作确认</p>
+              <h2>强制卸载 {{ confirmApp.name }}</h2>
+            </div>
+            <button class="icon-button" title="关闭" @click="confirmApp = null">×</button>
+          </div>
+          <div v-if="uninstallPlan" class="plan-grid">
+            <div><span>卸载器类型</span><strong>{{ uninstallPlan.kind }}</strong></div>
+            <div><span>来源</span><strong>{{ uninstallPlan.source }}</strong></div>
+            <div class="command-preview"><span>执行命令</span><code>{{ uninstallPlan.program }} {{ uninstallPlan.args }}</code></div>
+          </div>
+          <p v-else class="setting-status">未找到可用卸载器，请填写高级自定义命令。</p>
+          <label class="switch-row confirm-switch">
+            <span><strong>自动尝试多个静默参数</strong><small>按顺序尝试 /S、/silent、/quiet 等候选参数</small></span>
+            <input v-model="tryCandidates" type="checkbox" @change="refreshUninstallPlan" />
+          </label>
+          <label class="custom-command">
+            <span>自定义卸载命令（高级，可包含参数）</span>
+            <input v-model="customCommand" placeholder="例如 C:\Program Files (x86)\App\uninst.exe /S" @change="refreshUninstallPlan" />
+          </label>
+          <div class="force-confirm-actions">
+            <button class="secondary" @click="confirmApp = null">取消</button>
+            <button class="danger" :disabled="busy" @click="executeForceUninstall">确认强制卸载</button>
+          </div>
+        </section>
+
         <section v-if="updateInfo?.hasUpdate" class="update-banner">
           <div class="update-icon">↑</div>
           <div class="update-copy">

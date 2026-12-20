@@ -40,6 +40,7 @@ pub fn run() {
             commands::lock::open_install_location,
             commands::uninstall::uninstall_app,
             commands::uninstall::force_uninstall,
+            commands::uninstall::build_uninstall_plan,
             commands::cleanup::cleanup_residuals,
             commands::global_shortcut::get_global_shortcut,
             commands::global_shortcut::set_global_shortcut,
