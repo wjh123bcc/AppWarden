@@ -54,8 +54,8 @@ fn png_from_hicon(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Opti
             Some((&mut bitmap as *mut BITMAP).cast()),
         );
         if object_size == 0 || bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0 {
-            let _ = DeleteObject(icon_info.hbmColor.into());
-            let _ = DeleteObject(icon_info.hbmMask.into());
+            let _ = DeleteObject(icon_info.hbmColor);
+            let _ = DeleteObject(icon_info.hbmMask);
             let _ = DestroyIcon(hicon);
             return None;
         }
@@ -81,7 +81,7 @@ fn png_from_hicon(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Opti
         };
 
         let hdc = CreateCompatibleDC(HDC::default());
-        let old = SelectObject(hdc, icon_info.hbmColor.into());
+        let old = SelectObject(hdc, icon_info.hbmColor);
         let copied = GetDIBits(
             hdc,
             icon_info.hbmColor,
@@ -109,8 +109,8 @@ fn png_from_hicon(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Opti
             let _ = encoder.write_image(&pixels, width, height, image::ExtendedColorType::Rgba8);
 
             let _ = SelectObject(hdc, old);
-            let _ = DeleteObject(icon_info.hbmColor.into());
-            let _ = DeleteObject(icon_info.hbmMask.into());
+            let _ = DeleteObject(icon_info.hbmColor);
+            let _ = DeleteObject(icon_info.hbmMask);
             let _ = windows::Win32::Graphics::Gdi::DeleteDC(hdc);
             let _ = DestroyIcon(hicon);
             if !png.is_empty() {
@@ -119,8 +119,8 @@ fn png_from_hicon(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Opti
         }
 
         let _ = SelectObject(hdc, old);
-        let _ = DeleteObject(icon_info.hbmColor.into());
-        let _ = DeleteObject(icon_info.hbmMask.into());
+        let _ = DeleteObject(icon_info.hbmColor);
+        let _ = DeleteObject(icon_info.hbmMask);
         let _ = windows::Win32::Graphics::Gdi::DeleteDC(hdc);
         let _ = DestroyIcon(hicon);
         None

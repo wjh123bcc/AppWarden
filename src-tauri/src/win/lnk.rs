@@ -81,13 +81,18 @@ pub fn parse(app: &tauri::AppHandle, path: &str) -> Result<ParsedShortcut, Strin
         unsafe { CoUninitialize(); }
 
         let name = app_name(&target_path);
+        let icon_source = if icon_text.is_empty() {
+            target_path.to_string_lossy().into_owned()
+        } else {
+            icon_text.clone()
+        };
         return Ok(ParsedShortcut {
             name,
             exe_path: target_path.to_string_lossy().replace('/', "\\"),
             arguments: (!arguments.is_empty()).then_some(arguments),
             working_directory: (!working_text.is_empty()).then_some(working_text),
             icon_location: (!icon_text.is_empty()).then(|| format!("{}:{}", icon_text, icon_index)),
-            icon_base64: crate::win::icon::extract(app, if icon_text.is_empty() { &target_path.to_string_lossy() } else { &icon_text }),
+            icon_base64: crate::win::icon::extract(app, &icon_source),
         });
     }
 
