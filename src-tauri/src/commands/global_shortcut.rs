@@ -117,9 +117,9 @@ pub fn initialize_global_shortcut(app: &AppHandle) -> Result<(), String> {
 
     match app.global_shortcut().on_shortcut(config.global_shortcut.as_str(), shortcut_handler) {
         Ok(_) => {
-            match app.global_shortcut().is_registered(config.global_shortcut.as_str()) {
-                Ok(true) => Ok(()),
-                Ok(false) => {
+            if app.global_shortcut().is_registered(config.global_shortcut.as_str()) {
+                Ok(())
+            } else {
                     let message = format!("快捷键 {} 注册后未通过验证", display_shortcut(&config.global_shortcut));
                     if let Some(state) = app.try_state::<SharedGlobalShortcutState>() {
                         if let Ok(mut state) = state.lock() {
@@ -127,16 +127,6 @@ pub fn initialize_global_shortcut(app: &AppHandle) -> Result<(), String> {
                         }
                     }
                     Ok(())
-                }
-                Err(error) => {
-                    let message = format!("快捷键 {} 注册验证失败：{error}", display_shortcut(&config.global_shortcut));
-                    if let Some(state) = app.try_state::<SharedGlobalShortcutState>() {
-                        if let Ok(mut state) = state.lock() {
-                            state.startup_error = Some(message);
-                        }
-                    }
-                    Ok(())
-                }
             }
         }
         Err(error) => {
@@ -220,11 +210,7 @@ pub fn set_global_shortcut(app: AppHandle, shortcut: String) -> Result<ShortcutS
 
     match app.global_shortcut().on_shortcut(shortcut.as_str(), shortcut_handler) {
         Ok(_) => {
-            let registered = match app.global_shortcut().is_registered(shortcut.as_str()) {
-                Ok(true) => true,
-                Ok(false) => false,
-                Err(_) => false,
-            };
+            let registered = app.global_shortcut().is_registered(shortcut.as_str());
             if !registered {
                 let _ = app.global_shortcut().unregister(shortcut.as_str());
                 let rollback = app
