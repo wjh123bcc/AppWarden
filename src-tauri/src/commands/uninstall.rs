@@ -2,23 +2,34 @@ use crate::models::{AppItem, UninstallResult};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use winreg::enums::*;
+use winreg::RegKey;
 
 fn parse_executable(command: &str) -> (String, String) {
-    let command = command.trim().trim_start_matches('"');
-    if let Some(stripped) = command.strip_prefix("\"") {
+    let command = command.trim();
+    if let Some(stripped) = command.strip_prefix('"') {
         if let Some(index) = stripped.find('"') {
-            let exe = stripped[..index].to_string();
+            let exe = stripped[..index].trim().replace('/', "\\");
             let args = stripped[index + 1..].trim().to_string();
             return (exe, args);
         }
     }
-    if let Some(index) = command.find(".exe ") {
-        let exe = command[..index + 4].trim_matches('"').to_string();
-        let args = command[index + 5..].trim().to_string();
-        (exe, args)
-    } else {
-        (command.trim_matches('"').to_string(), String::new())
+
+    let lower = command.to_lowercase();
+    for extension in [".exe", ".com", ".bat", ".cmd"] {
+        if let Some(index) = lower.find(extension) {
+            let end = index + extension.len();
+            let exe = command[..end].trim_matches('"').trim().replace('/', "\\");
+            let args = command[end..].trim().to_string();
+            return (exe, args);
+        }
     }
+
+    let mut parts = command.split_whitespace();
+    let exe = parts.next().unwrap_or(command).trim_matches('"').replace('/', "\\");
+    let args = command[exe.len()..].trim().to_string();
+    (exe, args)
 }
 
 fn guid_from_command(command: &str) -> Option<String> {
@@ -49,22 +60,17 @@ fn guid_from_command(command: &str) -> Option<String> {
 }
 
 pub fn build_uninstall_command(app: &AppItem) -> Result<(String, String), String> {
-    let command = app.quiet_uninstall_string
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or(app.uninstall_string.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("未找到卸载命令")?;
-
+    let command = resolve_uninstall_command(app)
+        .ok_or("未找到卸载命令。请确认该应用确由注册表记录，或将安装目录中的卸载程序拖入后重试。")?;
     let lower = command.to_lowercase();
-    let (mut exe, mut args) = parse_executable(command);
+    let (mut exe, mut args) = parse_executable(&command);
 
-    if app.quiet_uninstall_string.as_deref().filter(|s| !s.trim().is_empty()).is_some() {
-        return Ok((exe, args));
+    if exe.is_empty() {
+        return Err("卸载程序路径为空".to_string());
     }
 
-    if lower.contains("msiexec") {
-        if let Some(guid) = guid_from_command(command) {
+    if let Some(guid) = guid_from_command(&command) {
+        if lower.contains("msiexec") {
             exe = "msiexec.exe".to_string();
             args = format!("/x {} /qn /norestart", guid);
             return Ok((exe, args));
@@ -72,35 +78,189 @@ pub fn build_uninstall_command(app: &AppItem) -> Result<(String, String), String
     }
 
     let lower_args = args.to_lowercase();
-    if lower.contains("nsis") || lower_args.is_empty() {
-        if !lower_args.contains("/s") && lower.contains(".exe") {
+    let has_explicit_silent_flag = lower_args.contains("/s")
+        || lower_args.contains("/verysilent")
+        || lower_args.contains("/silent")
+        || lower_args.contains("/qn");
+
+    if app.quiet_uninstall_string
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .is_some()
+        && has_explicit_silent_flag
+    {
+        return Ok((exe, args));
+    }
+
+    if lower.contains("inno") || lower.contains("innosetup") || lower.ends_with("\\unins000.exe") {
+        if !lower_args.contains("/verysilent") {
+            args.push_str(if args.is_empty() {
+                "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+            } else {
+                " /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+            });
+        }
+    } else if lower.contains("nsis") || lower.ends_with("\\uninst.exe") || lower.ends_with("\\uninstall.exe") {
+        if !lower_args.contains("/s") {
             args.push_str(if args.is_empty() { "/S" } else { " /S" });
         }
-    } else if lower_args.is_empty() || lower.contains("inno") {
-        if !lower_args.contains("/verysilent") {
-            args.push_str(if args.is_empty() { "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" } else { " /VERYSILENT /SUPPRESSMSGBOXES /NORESTART" });
+    } else if lower.contains("msiexec") {
+        if !lower_args.contains("/qn") {
+            args.push_str(if args.is_empty() {
+                "/qn /norestart"
+            } else {
+                " /qn /norestart"
+            });
+        }
+    } else if !has_explicit_silent_flag {
+        // 大多数国产安装器会接受 /S、/silent 或静默卸载参数；空参数交给程序可能弹窗。
+        if lower_args.is_empty() {
+            args.push_str("/S");
         }
     }
 
     Ok((exe, args))
 }
 
+fn resolve_uninstall_command(app: &AppItem) -> Option<String> {
+    if let Some(command) = app.quiet_uninstall_string
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(command.to_string());
+    }
+    if let Some(command) = app.uninstall_string
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(command.to_string());
+    }
+
+    let registry_command = find_registry_uninstall_command(app);
+    if registry_command.is_some() {
+        return registry_command;
+    }
+
+    find_uninstaller_in_install_location(app.install_location.as_deref())
+}
+
+fn find_registry_uninstall_command(app: &AppItem) -> Option<String> {
+    let roots = [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ];
+
+    let name_hint = app.name.trim().to_lowercase();
+    let location_hint = app.install_location.as_deref().unwrap_or("").replace('/', "\\").to_lowercase();
+    let exe_hint = app.exe_path.as_deref().unwrap_or("").replace('/', "\\").to_lowercase();
+
+    for (hive, path) in roots {
+        let root = RegKey::predef(hive);
+        let Ok(uninstall) = root.open_subkey(path) else { continue };
+        for subkey in uninstall.enum_keys().filter_map(Result::ok) {
+            let Ok(key) = uninstall.open_subkey(&subkey) else { continue };
+            let display_name: String = key.get_value("DisplayName").unwrap_or_default();
+            let install_location: String = key.get_value("InstallLocation").unwrap_or_default();
+            let display_icon: String = key.get_value("DisplayIcon").unwrap_or_default();
+
+            let name_match = !name_hint.is_empty()
+                && (display_name.to_lowercase().contains(&name_hint)
+                    || name_hint.contains(&display_name.to_lowercase()));
+            let location_match = !location_hint.is_empty()
+                && !install_location.is_empty()
+                && (install_location.replace('/', "\\").to_lowercase().contains(&location_hint)
+                    || location_hint.contains(&install_location.replace('/', "\\").to_lowercase()));
+            let icon_match = !exe_hint.is_empty()
+                && display_icon.to_lowercase().contains(
+                    &exe_hint.rsplit(['\\', '/']).next().unwrap_or("")
+                        .to_lowercase()
+                );
+
+            if name_match || location_match || icon_match {
+                let quiet: String = key.get_value("QuietUninstallString").unwrap_or_default();
+                if !quiet.trim().is_empty() {
+                    return Some(quiet);
+                }
+                let command: String = key.get_value("UninstallString").unwrap_or_default();
+                if !command.trim().is_empty() {
+                    return Some(command);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_uninstaller_in_install_location(location: Option<&str>) -> Option<String> {
+    let location = location?;
+    let dir = PathBuf::from(location);
+    if !dir.is_dir() {
+        return None;
+    }
+
+    let preferred_names = [
+        "unins000.exe",
+        "uninstall.exe",
+        "uninst.exe",
+        "unwise.exe",
+        "unwise32.exe",
+        "uninstaller.exe",
+    ];
+
+    for name in preferred_names {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().replace('/', "\\"));
+        }
+    }
+    for entry in std::fs::read_dir(&dir).ok()?.filter_map(Result::ok) {
+        let path = entry.path();
+        let file_name = path.file_name()?.to_string_lossy().to_lowercase();
+        if path.is_file()
+            && file_name.ends_with(".exe")
+            && (file_name.contains("uninstall")
+                || file_name.contains("uninst")
+                || file_name.contains("unwise"))
+        {
+            return Some(path.to_string_lossy().replace('/', "\\"));
+        }
+    }
+    None
+}
+
+fn split_command_args(args: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = args.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            ' ' | '\t' if !quoted => {
+                if !current.is_empty() {
+                    result.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    result
+}
+
 #[tauri::command]
 pub fn uninstall_app(app: AppItem) -> Result<UninstallResult, String> {
     let mut logs = vec![format!("开始普通卸载：{}", app.name)];
-    let command = app.uninstall_string
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("未找到普通卸载命令")?;
+    let command = resolve_uninstall_command(&app)
+        .ok_or("未找到普通卸载命令；已尝试注册表卸载项和安装目录中的卸载程序")?;
     let (exe, args) = parse_executable(command);
     logs.push(format!("卸载命令：{} {}", exe, args));
 
     let mut process = Command::new(&exe);
-    if !args.is_empty() {
-        for arg in args.split_whitespace() {
-            process.arg(arg);
-        }
-    }
+    for arg in split_command_args(&args) { process.arg(arg); }
     process.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let child = process.spawn().map_err(|e| format!("无法启动卸载器：{e}"))?;
     let pid = child.id();
@@ -130,9 +290,7 @@ pub fn force_uninstall(app: AppItem) -> Result<UninstallResult, String> {
     logs.push(format!("卸载命令：{} {}", exe, args));
 
     let mut command = Command::new(&exe);
-    if !args.is_empty() {
-        for arg in args.split_whitespace() { command.arg(arg); }
-    }
+    for arg in split_command_args(&args) { command.arg(arg); }
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 
     let mut child = command.spawn().map_err(|e| format!("无法启动卸载器：{e}"))?;
