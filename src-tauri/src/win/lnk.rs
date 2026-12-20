@@ -27,7 +27,7 @@ fn app_name(path: &Path) -> String {
 }
 
 #[cfg(windows)]
-pub fn parse(path: &str) -> Result<ParsedShortcut, String> {
+pub fn parse(app: &tauri::AppHandle, path: &str) -> Result<ParsedShortcut, String> {
     let source = Path::new(path);
     if !source.exists() {
         return Err("拖入的文件不存在".to_string());
@@ -87,7 +87,7 @@ pub fn parse(path: &str) -> Result<ParsedShortcut, String> {
             arguments: (!arguments.is_empty()).then_some(arguments),
             working_directory: (!working_text.is_empty()).then_some(working_text),
             icon_location: (!icon_text.is_empty()).then(|| format!("{}:{}", icon_text, icon_index)),
-            icon_base64: None,
+            icon_base64: crate::win::icon::extract(app, if icon_text.is_empty() { &target_path.to_string_lossy() } else { &icon_text }),
         });
     }
 
@@ -99,7 +99,7 @@ pub fn parse(path: &str) -> Result<ParsedShortcut, String> {
             arguments: None,
             working_directory: source.parent().map(|p| p.to_string_lossy().to_string()),
             icon_location: Some(source.to_string_lossy().to_string()),
-            icon_base64: None,
+            icon_base64: crate::win::icon::extract(app, &source.to_string_lossy()),
         });
     }
 
@@ -107,6 +107,6 @@ pub fn parse(path: &str) -> Result<ParsedShortcut, String> {
 }
 
 #[cfg(not(windows))]
-pub fn parse(_path: &str) -> Result<ParsedShortcut, String> {
+pub fn parse(_app: &tauri::AppHandle, _path: &str) -> Result<ParsedShortcut, String> {
     Err("快捷方式解析仅支持 Windows".to_string())
 }

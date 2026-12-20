@@ -107,6 +107,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
 .app-name strong { font-size: 12px; }
 .app-name small { max-width: 260px; margin-top: 3px; color: var(--faint); font-size: 9px; }
 .app-icon { display: grid; place-items: center; width: 34px; height: 34px; flex: 0 0 auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-strong); font-size: 12px; }
+.app-icon img { display: block; width: 24px; height: 24px; object-fit: contain; image-rendering: auto; }
 .muted { overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .source-tag { display: inline-flex; padding: 3px 6px; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); font-size: 9px; font-style: normal; }
 .status-dot { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }

@@ -23,19 +23,40 @@ fn read_u32(key: &RegKey, name: &str) -> Option<u32> {
     key.get_value::<u32, _>(name).ok()
 }
 
-fn scan_hive(root: &RegKey, path: &str) -> Vec<AppItem> {
+fn parse_exe_path(command: &str) -> Option<String> {
+    let trimmed = command.trim().trim_matches('"');
+    if let Some(index) = trimmed.to_lowercase().find(".exe") {
+        let candidate = trimmed[..index + 4].trim_matches('"').trim();
+        if candidate.to_lowercase().ends_with(".exe") {
+            return Some(candidate.replace('/', "\\"));
+        }
+    }
+    None
+}
+
+fn scan_hive(app: &tauri::AppHandle, root: &RegKey, path: &str) -> Vec<AppItem> {
     let Ok(uninstall) = root.open_subkey(path) else { return Vec::new(); };
     uninstall.enum_keys().filter_map(Result::ok).filter_map(|subkey| {
         let key = uninstall.open_subkey(&subkey).ok()?;
         let name = read_string(&key, "DisplayName")?;
         let id = format!("reg:{}:{}", subkey, name);
+        let display_icon = read_string(&key, "DisplayIcon");
+        let uninstall_string = read_string(&key, "UninstallString");
+        let exe_path = display_icon
+            .as_deref()
+            .map(|icon| icon.split_once(',').map(|(base, _)| base.trim()).unwrap_or(icon.trim()))
+            .filter(|path| path.to_lowercase().ends_with(".exe"))
+            .map(|path| path.replace('/', "\\"))
+            .or_else(|| uninstall_string.as_deref().and_then(parse_exe_path));
+        let icon_source = display_icon.as_deref().or(exe_path.as_deref());
+        let icon = icon_source.and_then(|source| crate::win::icon::extract(app, source));
         Some(AppItem {
             id,
             name,
-            exe_path: None,
-            icon: read_string(&key, "DisplayIcon"),
+            exe_path,
+            icon,
             install_location: read_string(&key, "InstallLocation"),
-            uninstall_string: read_string(&key, "UninstallString"),
+            uninstall_string,
             quiet_uninstall_string: read_string(&key, "QuietUninstallString"),
             publisher: read_string(&key, "Publisher"),
             size_kb: read_u32(&key, "EstimatedSize"),
@@ -54,7 +75,7 @@ pub fn scan_installed_apps(app: tauri::AppHandle) -> Result<Vec<AppItem>, String
         (RegKey::predef(HKEY_LOCAL_MACHINE), r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
         (RegKey::predef(HKEY_CURRENT_USER), r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
     ] {
-        apps.extend(scan_hive(&root, path));
+        apps.extend(scan_hive(&app, &root, path));
     }
 
     let mut seen = std::collections::HashMap::<String, usize>::new();

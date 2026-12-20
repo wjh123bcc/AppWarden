@@ -22,7 +22,7 @@ fn save(app: &tauri::AppHandle, items: &[AppItem]) -> Result<(), String> {
 
 #[tauri::command]
 pub fn parse_shortcut(app: tauri::AppHandle, path: String) -> Result<ParsedShortcut, String> {
-    crate::win::lnk::parse(&path)
+    crate::win::lnk::parse(&app, &path)
 }
 
 #[tauri::command]
@@ -33,7 +33,8 @@ pub fn lock_app(app: tauri::AppHandle, parsed: ParsedShortcut) -> Result<AppItem
         id,
         name: parsed.name,
         exe_path: Some(parsed.exe_path),
-        icon: parsed.icon_base64.or(parsed.icon_location),
+        icon: parsed.icon_base64.or_else(|| parsed.icon_location.as_deref()
+            .and_then(|source| crate::win::icon::extract(&app, source))),
         install_location: parsed.working_directory,
         uninstall_string: None,
         quiet_uninstall_string: None,

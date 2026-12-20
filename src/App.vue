@@ -575,7 +575,10 @@ onUnmounted(() => {
               @click="selectedAppId = app.id"
             >
               <span class="app-name">
-                <span class="app-icon">{{ app.name.slice(0, 1).toUpperCase() }}</span>
+                <span class="app-icon">
+                  <img v-if="app.icon" :src="app.icon" :alt="app.name" />
+                  <span v-else>{{ app.name.slice(0, 1).toUpperCase() }}</span>
+                </span>
                 <span>
                   <strong>{{ app.name }}</strong>
                   <small>{{ app.installLocation || app.exePath || '位置未知' }}</small>
