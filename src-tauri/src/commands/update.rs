@@ -14,6 +14,7 @@ pub struct UpdateInfo {
     pub published_at: Option<String>,
     pub checked_at: String,
     pub ignored: bool,
+    pub check_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,7 +62,12 @@ pub async fn check_for_update(app: AppHandle, force: bool) -> Result<UpdateInfo,
         .map_err(|error| format!("无法初始化更新检查：{error}"))?;
 
     let response = client
-        .get("https://api.github.com/repos/wjh123bcc/AppWarden/releases/latest")
+        .get(format!(
+            "https://api.github.com/repos/wjh123bcc/AppWarden/releases/latest?ts={}",
+            chrono::Utc::now().timestamp_millis()
+        ))
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
         .map_err(|error| format!("GitHub 连接失败：{error}"))?;
@@ -114,6 +120,7 @@ pub async fn check_for_update(app: AppHandle, force: bool) -> Result<UpdateInfo,
         published_at: release.published_at,
         checked_at: checked_timestamp(),
         ignored,
+        check_error: None,
     })
 }
 

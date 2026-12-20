@@ -44,7 +44,7 @@ jobs:
         with:
           projectPath: "."
           args: "--bundles nsis"
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.4' }}
-          releaseName: "AppWarden v0.0.4"
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.5' }}
+          releaseName: "AppWarden v0.0.5"
           releaseDraft: false
           prerelease: false

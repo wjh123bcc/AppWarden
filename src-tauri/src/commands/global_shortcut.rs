@@ -84,10 +84,8 @@ pub fn toggle_window(app: &AppHandle) -> Result<(), String> {
     } else {
         window.show().map_err(|error| error.to_string())?;
         let _ = window.unminimize();
-        let _ = window.set_always_on_top(true);
         let _ = window.center();
         window.set_focus().map_err(|error| error.to_string())?;
-        let _ = window.set_always_on_top(false);
         let _ = app.emit("appwarden://focus-search", ());
     }
     Ok(())
@@ -106,13 +104,43 @@ pub fn initialize_global_shortcut(app: &AppHandle) -> Result<(), String> {
         startup_error: None,
     })) as SharedGlobalShortcutState);
 
-    match app
-        .global_shortcut()
-        .on_shortcut(config.global_shortcut.as_str(), shortcut_handler)
-    {
-        Ok(_) => Ok(()),
+    let unregister = app.global_shortcut().unregister_all();
+    if let Err(error) = unregister {
+        let message = format!("注销旧快捷键失败：{error}");
+        if let Some(state) = app.try_state::<SharedGlobalShortcutState>() {
+            if let Ok(mut state) = state.lock() {
+                state.startup_error = Some(message);
+            }
+        }
+        return Ok(());
+    }
+
+    match app.global_shortcut().on_shortcut(config.global_shortcut.as_str(), shortcut_handler) {
+        Ok(_) => {
+            match app.global_shortcut().is_registered(config.global_shortcut.as_str()) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    let message = format!("快捷键 {} 注册后未通过验证", display_shortcut(&config.global_shortcut));
+                    if let Some(state) = app.try_state::<SharedGlobalShortcutState>() {
+                        if let Ok(mut state) = state.lock() {
+                            state.startup_error = Some(message);
+                        }
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    let message = format!("快捷键 {} 注册验证失败：{error}", display_shortcut(&config.global_shortcut));
+                    if let Some(state) = app.try_state::<SharedGlobalShortcutState>() {
+                        if let Ok(mut state) = state.lock() {
+                            state.startup_error = Some(message);
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
         Err(error) => {
-            let message = format!("快捷键 {} 注册失败：{error}", config.global_shortcut);
+            let message = format!("快捷键 {} 注册失败：{error}", display_shortcut(&config.global_shortcut));
             if let Some(state) = app.try_state::<SharedGlobalShortcutState>() {
                 if let Ok(mut state) = state.lock() {
                     state.startup_error = Some(message);
@@ -192,6 +220,34 @@ pub fn set_global_shortcut(app: AppHandle, shortcut: String) -> Result<ShortcutS
 
     match app.global_shortcut().on_shortcut(shortcut.as_str(), shortcut_handler) {
         Ok(_) => {
+            let registered = match app.global_shortcut().is_registered(shortcut.as_str()) {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(_) => false,
+            };
+            if !registered {
+                let _ = app.global_shortcut().unregister(shortcut.as_str());
+                let rollback = app
+                    .global_shortcut()
+                    .on_shortcut(old_config.global_shortcut.as_str(), shortcut_handler);
+                let message = if rollback.is_ok() {
+                    format!("快捷键 {} 注册后未通过验证；已恢复旧快捷键 {}", display_shortcut(&shortcut), display_shortcut(&old_config.global_shortcut))
+                } else {
+                    format!("快捷键 {} 注册后未通过验证；旧快捷键恢复失败", display_shortcut(&shortcut))
+                };
+                let state = app
+                    .try_state::<SharedGlobalShortcutState>()
+                    .ok_or_else(|| "快捷键状态未初始化".to_string())?;
+                let mut state = state.lock().map_err(|_| "快捷键状态锁定失败".to_string())?;
+                state.config = old_config.clone();
+                state.startup_error = Some(message.clone());
+                return Ok(ShortcutStatus {
+                    ok: false,
+                    message,
+                    shortcut: old_config.global_shortcut,
+                    hide_on_blur: old_config.hide_on_blur,
+                });
+            }
             let config = AppConfig {
                 global_shortcut: shortcut.clone(),
                 hide_on_blur: old_config.hide_on_blur,

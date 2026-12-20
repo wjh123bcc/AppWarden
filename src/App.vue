@@ -60,6 +60,7 @@ interface UpdateInfo {
   publishedAt?: string
   checkedAt: string
   ignored: boolean
+  checkError?: string
 }
 
 interface AppPreferences {
