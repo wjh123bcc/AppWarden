@@ -1,6 +1,8 @@
 use crate::commands::global_shortcut::{load_config, save_config};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
+use winreg::enums::HKEY_CURRENT_USER;
+use winreg::RegKey;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,27 +52,103 @@ fn checked_timestamp() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+fn get_windows_proxy() -> Option<String> {
+    let root = RegKey::predef(HKEY_CURRENT_USER);
+    let settings = root.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings").ok()?;
+    let enabled: u32 = settings.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+
+    let proxy: String = settings.get_value("ProxyServer").unwrap_or_default();
+    let proxy = proxy.trim();
+    if proxy.is_empty() {
+        return None;
+    }
+
+    let selected = proxy
+        .split(';')
+        .find_map(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                None
+            } else if let Some((scheme, address)) = entry.split_once('=') {
+                if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+                    Some(address.trim())
+                } else {
+                    None
+                }
+            } else {
+                Some(entry)
+            }
+        })?;
+
+    if selected.starts_with("http://") || selected.starts_with("https://") {
+        Some(selected.to_string())
+    } else {
+        Some(format!("http://{selected}"))
+    }
+}
+
+fn build_update_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("AppWarden-Update-Client")
+        .timeout(std::time::Duration::from_secs(12));
+
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy)
+                .map_err(|error| format!("无法配置系统代理：{error}"))?,
+        );
+    }
+
+    builder
+        .build()
+        .map_err(|error| format!("无法初始化更新检查：{error}"))
+}
+
+async fn send_release_request(
+    proxy: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let client = build_update_client(proxy)?;
+    let url = format!(
+        "https://api.github.com/repos/wjh123bcc/AppWarden/releases/latest?ts={}",
+        chrono::Utc::now().timestamp_millis()
+    );
+
+    client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|error| match proxy {
+            Some(proxy) => format!("通过代理 {proxy} 连接 GitHub 失败：{error}"),
+            None => format!("GitHub 连接失败：{error}"),
+        })
+}
+
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle, force: bool) -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let config = load_config(&app);
 
-    let client = reqwest::Client::builder()
-        .user_agent("AppWarden-Update-Client")
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|error| format!("无法初始化更新检查：{error}"))?;
-
-    let response = client
-        .get(format!(
-            "https://api.github.com/repos/wjh123bcc/AppWarden/releases/latest?ts={}",
-            chrono::Utc::now().timestamp_millis()
-        ))
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .map_err(|error| format!("GitHub 连接失败：{error}"))?;
+    let proxy = get_windows_proxy();
+    let response = match send_release_request(proxy.as_deref()).await {
+        Ok(response) => response,
+        Err(proxy_error) => {
+            if proxy.is_some() {
+                match send_release_request(None).await {
+                    Ok(response) => response,
+                    Err(direct_error) => {
+                        return Err(format!("{proxy_error}；直连回退失败：{direct_error}"));
+                    }
+                }
+            } else {
+                return Err(proxy_error);
+            }
+        }
+    };
 
     if !response.status().is_success() {
         let status = response.status();
