@@ -4,7 +4,7 @@ use std::collections::HashSet;
 #[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM, BOOL};
 #[cfg(windows)]
-use windows::core::{Interface, PCWSTR};
+use windows::core::Interface;
 #[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -23,7 +23,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, SendMessageW, BM_CLICK, WM_CLOSE,
+    IsWindowVisible, SendMessageW, BM_CLICK,
 };
 
 #[cfg(windows)]
@@ -115,7 +115,7 @@ fn uia_click_positive_buttons(window: HWND) -> Vec<String> {
                 return Vec::new();
             }
         };
-        let elements = match root.FindAll(TreeScope_Subtree, condition) {
+        let elements = match root.FindAll(TreeScope_Subtree, &condition) {
             Ok(value) => value,
             Err(_) => {
                 let _ = CoUninitialize();
@@ -155,7 +155,7 @@ fn uia_click_positive_buttons(window: HWND) -> Vec<String> {
 unsafe extern "system" fn click_child(window: HWND, payload: LPARAM) -> BOOL {
     let text = window_text(window);
     if let Some(action) = button_priority(&text) {
-        let already = &mut *(payload.0 as *mut Option<String>);
+        let already = unsafe { &mut *(payload.0 as *mut Option<String>) };
         if already.is_none() {
             *already = Some(action.to_string());
             unsafe {
@@ -172,7 +172,7 @@ unsafe extern "system" fn enum_callback(window: HWND, payload: LPARAM) -> BOOL {
         return true.into();
     }
 
-    let context = &mut *(payload.0 as *mut SuppressionContext);
+    let context = unsafe { &mut *(payload.0 as *mut SuppressionContext) };
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
     if !context.process_ids.contains(&pid) {

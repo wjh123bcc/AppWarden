@@ -3,6 +3,8 @@ use std::collections::HashSet;
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, BOOL};
 #[cfg(windows)]
+use windows::core::PWSTR;
+#[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
     TH32CS_SNAPPROCESS,
@@ -64,7 +66,7 @@ pub fn terminate_related(app_name: &str, install_location: Option<&str>) -> Vec<
                     if QueryFullProcessImageNameW(
                         handle,
                         PROCESS_NAME_FORMAT(0),
-                        windows_core::PWSTR(buffer.as_mut_ptr()),
+                        PWSTR(buffer.as_mut_ptr()),
                         &mut size,
                     ).is_ok() {
                         exe_path = String::from_utf16_lossy(&buffer[..size as usize]);

@@ -211,10 +211,8 @@ pub fn build_uninstall_plan(
         )]
     };
 
-    if let Some(guid) = guid_from_command(&command) {
-        if kind == "MSI" {
-            program = "msiexec.exe".to_string();
-        }
+    if kind == "MSI" {
+        program = "msiexec.exe".to_string();
     }
 
     Ok(crate::models::UninstallPlan {
