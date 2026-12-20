@@ -30,7 +30,7 @@ pub fn disable_related_tasks(app_name: &str, install_location: Option<&str>) -> 
         if task_name.is_empty() {
             continue;
         }
-        logs.push(format!("发现相关计划任务：{task_name}");
+        logs.push(format!("发现相关计划任务：{task_name}"));
         match Command::new("schtasks.exe")
             .args(["/change", "/tn", task_name, "/disable"])
             .output()
