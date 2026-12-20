@@ -256,7 +256,7 @@ pub fn uninstall_app(app: AppItem) -> Result<UninstallResult, String> {
     let mut logs = vec![format!("开始普通卸载：{}", app.name)];
     let command = resolve_uninstall_command(&app)
         .ok_or("未找到普通卸载命令；已尝试注册表卸载项和安装目录中的卸载程序")?;
-    let (exe, args) = parse_executable(command);
+    let (exe, args) = parse_executable(&command);
     logs.push(format!("卸载命令：{} {}", exe, args));
 
     let mut process = Command::new(&exe);
