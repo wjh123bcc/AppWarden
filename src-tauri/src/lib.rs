@@ -52,6 +52,9 @@ pub fn run() {
             commands::update::check_for_update,
             commands::update::ignore_update,
             commands::update::open_release_page,
+            commands::log::record_uninstall_log,
+            commands::log::get_uninstall_logs,
+            commands::log::open_uninstall_logs,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

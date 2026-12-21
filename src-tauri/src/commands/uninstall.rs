@@ -376,31 +376,54 @@ fn split_command_args(args: &str) -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn uninstall_app(app: AppItem, custom_command: Option<String>) -> Result<UninstallResult, String> {
+pub fn uninstall_app(
+    handle: tauri::AppHandle,
+    app: AppItem,
+    custom_command: Option<String>,
+) -> Result<UninstallResult, String> {
     let mut logs = vec![format!("开始普通卸载：{}", app.name)];
-    let plan = build_uninstall_plan(app.clone(), custom_command, Some(false))?;
+    let plan = match build_uninstall_plan(app.clone(), custom_command, Some(false)) {
+        Ok(plan) => plan,
+        Err(error) => {
+            logs.push(format!("失败：{error}"));
+            let _ = crate::commands::log::append_uninstall_log(&handle, &app.name, false, &logs);
+            return Err(error);
+        }
+    };
     let (exe, args) = (plan.program.clone(), plan.args.clone());
     logs.push(format!("卸载命令：{} {}", exe, args));
 
     let mut process = Command::new(&exe);
     for arg in split_command_args(&args) { process.arg(arg); }
     process.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let child = process.spawn().map_err(|e| format!("无法启动卸载器：{e}"))?;
+    let child = process.spawn().map_err(|e| {
+        logs.push(format!("无法启动卸载器：{e}"));
+        let _ = crate::commands::log::append_uninstall_log(&handle, &app.name, false, &logs);
+        format!("无法启动卸载器：{e}")
+    })?;
     let pid = child.id();
     logs.push(format!("卸载器进程 PID：{pid}"));
 
-    Ok(UninstallResult {
+    let result = UninstallResult {
         success: true,
         pid: Some(pid),
         message: "普通卸载器已启动，请在卸载器中确认".to_string(),
         logs,
         residuals: Vec::new(),
         plan: Some(plan),
-    })
+    };
+    let _ = crate::commands::log::append_uninstall_log(
+        &handle,
+        &app.name,
+        true,
+        &result.logs,
+    );
+    Ok(result)
 }
 
 #[tauri::command]
 pub fn force_uninstall(
+    handle: tauri::AppHandle,
     app: AppItem,
     custom_command: Option<String>,
     try_candidates: Option<bool>,
@@ -422,11 +445,19 @@ pub fn force_uninstall(
         app.install_location.as_deref(),
     ));
 
-    let plan = build_uninstall_plan(app.clone(), custom_command, try_candidates)?;
+    let plan = match build_uninstall_plan(app.clone(), custom_command, try_candidates) {
+        Ok(plan) => plan,
+        Err(error) => {
+            logs.push(format!("失败：{error}"));
+            let _ = crate::commands::log::append_uninstall_log(&handle, &app.name, false, &logs);
+            return Err(error);
+        }
+    };
     let candidates = plan.candidates.clone();
     let mut pid = None;
     let mut timed_out = false;
     let mut residuals = Vec::new();
+    let mut started_any = false;
 
     for (index, candidate) in candidates.iter().enumerate() {
         let (exe, args) = parse_executable(candidate);
@@ -453,6 +484,7 @@ pub fn force_uninstall(
                 continue;
             }
         };
+        started_any = true;
         pid = Some(child.id());
         logs.push(format!("卸载器进程 PID：{}", child.id()));
 
@@ -488,12 +520,36 @@ pub fn force_uninstall(
     if residuals.is_empty() {
         residuals = crate::commands::cleanup::scan_residuals(&app);
     }
-    Ok(UninstallResult {
-        success: true,
+    let success = started_any
+        && !timed_out
+        && residuals.is_empty();
+    let message = if success {
+        "卸载完成，未发现残留".to_string()
+    } else if timed_out {
+        "卸载超时，请查看日志并手动完成或重试".to_string()
+    } else if residuals.is_empty() {
+        "未能启动卸载器，请查看日志并选择手动卸载".to_string()
+    } else {
+        format!("卸载后仍有 {} 项残留，请确认清理", residuals.len())
+    };
+    if !success {
+        logs.push(format!("卸载失败判定：{}", message));
+    } else {
+        logs.push("卸载成功判定：未发现目录、卸载项或服务计划任务残留".to_string());
+    }
+    let result = UninstallResult {
+        success,
         pid,
-        message: "卸载流程已结束，请确认残留并手动清理".to_string(),
+        message,
         logs,
         residuals,
         plan: Some(plan),
-    })
+    };
+    let _ = crate::commands::log::append_uninstall_log(
+        &handle,
+        &app.name,
+        success,
+        &result.logs,
+    );
+    Ok(result)
 }

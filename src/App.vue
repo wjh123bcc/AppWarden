@@ -82,6 +82,14 @@ interface AppPreferences {
   backdropBlur: boolean
 }
 
+interface UninstallLogRecord {
+  fileName: string
+  appName: string
+  success: boolean
+  createdAt: string
+  lines: string[]
+}
+
 const openMenuAppId = ref('')
 
 type Page = 'apps' | 'locked' | 'logs' | 'settings' | 'about'
@@ -116,6 +124,10 @@ const confirmApp = ref<AppItem | null>(null)
 const uninstallPlan = ref<UninstallPlan | null>(null)
 const customCommand = ref('')
 const tryCandidates = ref(true)
+const uninstallLogRecords = ref<UninstallLogRecord[]>([])
+const failureLogModal = ref(false)
+const failureLogTitle = ref('')
+const failureLogLines = ref<string[]>([])
 
 const currentVersion = packageInfo.version
 const recentLogs = computed(() => logs.value.slice(-100).reverse())
@@ -218,8 +230,16 @@ async function normalUninstall(app: AppItem) {
     const result = await invoke<UninstallResult>('uninstall_app', { app, customCommand: null })
     logs.value = [...logs.value, ...result.logs]
     status.value = result.message
+    await loadUninstallLogs()
+    if (!result.success) {
+      showFailureLog(app.name, result.logs)
+      await recordFailureInLog(app.name, result.logs)
+    }
   } catch (error) {
-    logs.value.push(String(error))
+    const failure = [`普通卸载启动失败：${String(error)}`]
+    logs.value.push(...failure)
+    showFailureLog(app.name, failure)
+    await recordFailureInLog(app.name, failure)
   } finally {
     busy.value = false
   }
@@ -272,9 +292,16 @@ async function executeForceUninstall() {
     residuals.value = result.residuals
     if (result.plan) uninstallPlan.value = result.plan
     status.value = result.message
+    await loadUninstallLogs()
+    if (!result.success) {
+      showFailureLog(app.name, result.logs)
+    }
   } catch (error) {
-    logs.value.push(String(error))
+    const failure = [`强制卸载失败：${String(error)}`]
+    logs.value.push(...failure)
     status.value = '强制卸载失败'
+    showFailureLog(app.name, failure)
+    await recordFailureInLog(app.name, failure)
   } finally {
     busy.value = false
     confirmApp.value = null
@@ -486,10 +513,49 @@ function formatReleaseNotes(notes: string) {
   return plain.length > 180 ? `${plain.slice(0, 180)}…` : plain
 }
 
+async function loadUninstallLogs() {
+  try {
+    uninstallLogRecords.value = await invoke<UninstallLogRecord[]>('get_uninstall_logs')
+  } catch (error) {
+    logs.value.push(`读取卸载日志失败：${String(error)}`)
+  }
+}
+
+async function openUninstallLogFolder() {
+  try {
+    await invoke('open_uninstall_logs')
+  } catch (error) {
+    logs.value.push(`打开卸载日志目录失败：${String(error)}`)
+  }
+}
+
+async function recordFailureInLog(appName: string, lines: string[]) {
+  try {
+    await invoke('record_uninstall_log', {
+      appName,
+      success: false,
+      lines,
+    })
+  } catch {
+    // 日志保存失败时仍保留界面弹窗内容。
+  }
+  await loadUninstallLogs()
+}
+
+function showFailureLog(appName: string, lines: string[]) {
+  failureLogTitle.value = `${appName} 卸载失败`
+  failureLogLines.value = lines.length
+    ? lines
+    : ['卸载未完成，未返回详细日志']
+  failureLogModal.value = true
+  page.value = 'logs'
+}
+
 onMounted(async () => {
   applyTheme()
   await refresh()
   await loadShortcutAndPreferences()
+  await loadUninstallLogs()
 
   const tauriWindow = getCurrentWindow()
   unlisteners.push(await tauriWindow.onDragDropEvent((event) => {
@@ -577,6 +643,25 @@ onUnmounted(() => {
       </header>
 
       <main class="content">
+        <section v-if="failureLogModal" class="failure-log-modal" role="dialog" aria-modal="true">
+          <div class="failure-log-dialog">
+            <div class="failure-log-head">
+              <div>
+                <p class="eyebrow">卸载失败</p>
+                <h2>{{ failureLogTitle }}</h2>
+              </div>
+              <button class="icon-button" title="关闭" @click="failureLogModal = false">×</button>
+            </div>
+            <div class="failure-log-body">
+              <div v-for="(line, index) in failureLogLines" :key="index">{{ line }}</div>
+            </div>
+            <div class="failure-log-actions">
+              <button class="secondary" @click="openUninstallLogFolder">打开日志目录</button>
+              <button class="primary" @click="failureLogModal = false">关闭</button>
+            </div>
+          </div>
+        </section>
+
         <section v-if="confirmApp" class="force-confirm">
           <div class="force-confirm-head">
             <div>
@@ -699,8 +784,24 @@ onUnmounted(() => {
 
         <template v-else-if="page === 'logs'">
           <div class="page-heading">
-            <div><p class="eyebrow">操作历史</p><h1>卸载记录与日志</h1><p>最近 {{ recentLogs.length }} 条本次会话记录</p></div>
+            <div><p class="eyebrow">操作历史</p><h1>卸载记录与日志</h1><p>最近持久化日志与本次会话记录</p></div>
+            <button class="secondary" @click="openUninstallLogFolder">打开日志目录</button>
           </div>
+          <section v-if="uninstallLogRecords.length" class="saved-log-panel">
+            <div
+              v-for="record in uninstallLogRecords"
+              :key="record.fileName"
+              class="saved-log-row"
+            >
+              <button class="saved-log-main" @click="showFailureLog(record.appName, record.lines)">
+                <i :class="{ success: record.success }"></i>
+                <span>
+                  <strong>{{ record.appName }} · {{ record.success ? '成功' : '失败' }}</strong>
+                  <small>{{ record.createdAt || record.fileName }}</small>
+                </span>
+              </button>
+            </div>
+          </section>
           <section class="log-panel">
             <div v-for="(line, index) in recentLogs" :key="index" class="log-line">
               <span>{{ String(recentLogs.length - index).padStart(3, '0') }}</span>
